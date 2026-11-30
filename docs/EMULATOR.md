@@ -1,12 +1,14 @@
-# Morgana — the alternative to QEMU
+# Morgana — ApexRift's test machines
 
 **Morgana** is the name of the thing, after *Fata Morgana*: a machine that is
 not there, seen clearly enough to steer by. It was called ARVM while it lived
 inside ApexRift (named 2026-09-25), and the two files were `tools/a64emu.kr` and
 `tools/x86emu.kr`; on moving to this repository they became `morgana-a64` and
 `morgana-x86`, and they announce themselves under those names on stderr. Two
-emulators, written in KernRift, each gated against the QEMU it replaces on
-transcripts that must agree **byte for byte**.
+emulators, written in KernRift, each gated against QEMU on transcripts that
+must agree **byte for byte**. They are a test instrument for ApexRift, modelling
+what ApexRift uses and stopping on anything else, not a general-purpose
+replacement for QEMU (the README says what that means in practice).
 
 | | file | gated in | against |
 |---|---|---|---|
@@ -803,7 +805,7 @@ compares it with an ApexRift checkout when `MORGANA_APEXRIFT` names one.
 - **The heartbeat:** 525 beats, one every 2.2 s. The first period, 16 M steps, would have been 35 s apart on this core: past ApexRift's 30 s kill. The final review's call to shorten it is what let this run finish.
 - **Visibility:** for the whole 19 minutes the phone showed nothing (no console, no arsh, a frozen screen), until the program returned. Making a running program observable (a console flush during the run, a liveness line, a way to stop it) is ApexRift's to build.
 
-## Left to do before it can replace QEMU
+## Left to do (on the way to standing in for QEMU, where ApexRift needs it)
 
 - ~~x86_64, which is the architecture the main kernel runs on.~~ **Answered, but
   not the way this list expected:** `morgana-a64` is still arm64 only, and x86_64 is

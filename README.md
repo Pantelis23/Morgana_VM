@@ -4,6 +4,45 @@ Two machine emulators written in [KernRift](https://github.com/Heniokhos-Systems
 each held to one standard: run the same guest as QEMU and print the **same
 transcript, byte for byte**.
 
+## What it is, and what it is not
+
+**Morgana is a test instrument for the [ApexRift](https://github.com/Pantelis23/ApexRift)
+kernel, not a general-purpose emulator, and not an alternative to QEMU.**
+
+It exists so that an ApexRift build can be run, compared and checked before it
+goes onto real hardware. It is used to:
+
+- boot ApexRift kernels and test guests, and compare their transcripts with
+  QEMU's byte for byte;
+- stand in for the two physical machines ApexRift targets (the author's ASUS ROG
+  Strix G18 G815LW laptop, `--machine=g815`, and a Redmi Note 8 Pro,
+  `--machine=begonia`), modelled from their own boot reports and registers, so a
+  kernel that would hang or misbehave on them is caught first;
+- preflight a phone kernel (`--preflight`), on the desktop or as an ARX on the
+  phone itself.
+
+What that means if you are looking for an emulator:
+
+- **It models only what ApexRift uses.** Its machines are QEMU's `virt` and
+  `q35` (with OVMF's UEFI interface, emulated rather than run) as ApexRift's
+  tests configure them, plus the two physical profiles. The devices are the ones
+  ApexRift's drivers touch. Anything else is not there.
+- **It stops rather than guesses.** An unknown instruction or an unmodelled
+  device access ends the run with a named reason. That is the point for a test
+  instrument, and it means a general guest (Linux, a BIOS, another OS) will not
+  get far.
+- **It is an interpreter, and slow.** On a desktop, the phone kernel's 551 M
+  instructions to its shell take about a minute; on the phone, 19 minutes. One
+  core, no display window, no JIT.
+- **QEMU stays the reference.** Morgana is checked against QEMU, not instead of
+  it: every comparison in `./test.sh` needs `qemu-system-x86_64` or
+  `qemu-system-aarch64`.
+
+That may change as it grows, but today use QEMU for anything that is not
+ApexRift.
+
+## The two machines
+
 - **`morgana-x86`** (`src/morgana-x86.kr`) — an x86_64 machine. It runs flat
   images from their first instruction (krc's 32-bit boot stub, the long-mode
   switch, then 64-bit code) and boots the real ApexRift kernel identically to
@@ -18,7 +57,7 @@ transcript, byte for byte**.
   host directory) on a model of QEMU's q35 machine as OVMF hands it over:
   firmware tables and services emulated, not run, and the real ApexRift
   `BOOTX64.EFI` boots identically to QEMU+OVMF. `--machine=g815` makes that
-  machine the user's ASUS ROG Strix G18 G815LW laptop instead, from its boot
+  machine the author's ASUS ROG Strix G18 G815LW laptop instead, from its boot
   reports and its own firmware tables: ApexRift's `+diag` kernel writes the
   laptop's boot report there line for line, outside a declared list.
 - **`morgana-a64`** (`src/morgana-a64.kr`) — an AArch64 machine: stage-1
