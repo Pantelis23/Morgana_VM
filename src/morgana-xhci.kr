@@ -1,0 +1,1341 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// src/morgana-xhci.kr -- an xHCI host controller (xHCI 1.2, Intel 2019).
+//
+// ONE STRICT CORE, CONFIGURED. A configuration record says what a controller IS -- its
+// capability registers, its extended capabilities, its ports and what is on
+// them, its scratchpad count -- and the core is the same for every one:
+//
+//   xx_cfg_qemu()    QEMU 10.2.1's qemu-xhci with usb-kbd, on morgana-x86's
+//                    multiboot machine (--xhci), held line for line to QEMU
+//                    by scripts/xhci-vs-qemu.sh;
+//   xx_cfg_g815(i)   the laptop's three (--machine=g815), from boot 5.
+//
+// STRICT: a violation is answered as the spec names it (a completion code,
+// HCE, a TRB Error) when it names one; otherwise it is stop 20 with a note
+// naming the section, or saying it is the model's choice (PROVISIONAL(P-NNN),
+// docs/g815-provisional.md). It never quietly accepts. QEMU is more lenient in
+// places; a correct driver cannot tell, which is what the comparison proves.
+//
+// The QEMU source cited below is hw/usb/hcd-xhci.c at v10.2.1.
+//
+// POLLED: no interrupt is ever delivered (D1 polls; MSI is out of scope).
+// IMAN.IP and USBSTS.EINT are kept, so a driver that reads them sees them.
+//
+// SYNCHRONOUS WHERE QEMU IS: a doorbell runs its ring before the write returns,
+// HCRST completes at once (CNR never seen set), R/S takes effect at once.
+
+static uint64 XE_XHCI = 20                     // stop reason: "an xHCI request this model refuses"
+static uint64 XX_MAX = 3
+static uint64 XX_PORTS = 32
+static uint64 xx_n = 0                         // controllers
+static uint64 xx_next = 0                      // the step of the next xx_poll
+
+fn xx_refuse(uint64 note) { xe_stop_note(XE_XHCI, note) }
+
+// --- the configuration record -----------------------------------------------------
+// XXC_SIZE (1024) bytes; what each field holds is in its name.
+static uint64 XXC_CAP0 = 0                     // CAPLENGTH | HCIVERSION << 16
+static uint64 XXC_HCS1 = 8
+static uint64 XXC_HCS2 = 16
+static uint64 XXC_HCS3 = 24
+static uint64 XXC_HCC1 = 32
+static uint64 XXC_HCC2 = 40
+static uint64 XXC_DBOFF = 48
+static uint64 XXC_RTSOFF = 56
+static uint64 XXC_SPAN = 64                    // BAR0's size
+static uint64 XXC_XECP = 72                    // pointer to (offset, value) dword pairs, read-only
+static uint64 XXC_NXECP = 80
+static uint64 XXC_CFG = 88                     // pointer to a 256-byte PCI header (0: the platform owns it)
+static uint64 XXC_CFGW = 96                    // pointer to its 256-byte writable mask
+static uint64 XXC_DEVFN = 104                  // (bus << 8 | dev << 3 | fn) on the multiboot machine
+static uint64 XXC_G815 = 112                   // 1: one of the laptop's (the post-EBS rules)
+static uint64 XXC_LEG = 120                    // the USB Legacy Support capability's offset, 0 none (§7.1)
+static uint64 XXC_THIN = 440                   // 1: a firmware-owned controller no driver takes (g815's 00:0d.0, 17:00.0)
+static uint64 XXC_KEY = 448                    // its PCI function, bus << 8 | devfn (g815: the platform's header)
+static uint64 XXC_XEND = 456                   // g815: the end of the last extended capability's extent
+static uint64 XXC_PORTDEV = 128                // 32 slots: the device on port p at 128 + 8 * (p - 1), 0 none
+static uint64 XXC_PRE = 384                    // 1: the state below is what the firmware left (else power-on)
+static uint64 XXC_USBCMD0 = 392
+static uint64 XXC_USBSTS0 = 400
+static uint64 XXC_CONFIG0 = 408
+static uint64 XXC_LEGSUP0 = 416
+static uint64 XXC_LEGCTL0 = 424
+static uint64 XXC_BAR0 = 432                   // a BAR0 the platform placed (g815), 0: the record's PCI header
+static uint64 XXC_PORTSC0 = 512                // 32 slots: PORTSC as the firmware left it
+static uint64 XXC_SIZE = 1024
+
+// --- per-controller state ---------------------------------------------------------
+static u64[3] xx_cfgp                          // its record
+static u64[3] xx_usbcmd
+static u64[3] xx_usbsts
+static u64[3] xx_dnctrl
+static u64[3] xx_crcr                          // as written: pointer | RCS (low bits as the driver set them)
+static u64[3] xx_crr                           // Command Ring Running (§5.4.5)
+static u64[3] xx_cr_dq                         // the command ring's dequeue pointer
+static u64[3] xx_cr_ccs                        // ... and its consumer cycle state
+static u64[3] xx_dcbaap
+static u64[3] xx_config
+static u64[3] xx_iman
+static u64[3] xx_imod
+static u64[3] xx_erstsz
+static u64[3] xx_erstba
+static u64[3] xx_erdp
+static u64[3] xx_er_seg                        // the event ring segment (one), from the ERST at ERSTBA's write
+static u64[3] xx_er_size
+static u64[3] xx_er_i                          // its enqueue index
+static u64[3] xx_er_pcs                        // its producer cycle state
+static u64[3] xx_er_ok                         // an ERST has been taken
+static u64[3] xx_er_full                       // an Event Ring Full Error has been posted
+static u64[96] xx_portsc                       // [c * 32 + p - 1]
+static u64[96] xx_pr_at                        // a port reset in progress: the step it completes at; 0 none
+// SLOTS (§4.5.3) and their endpoints, at most 15 slots a controller (the model's
+// scope; CONFIG.MaxSlotsEn above it is refused). [c * 16 + s]
+static uint64 XX_SLOTS = 16
+static u64[48] xx_sl_state                     // 0 Disabled, 1 Enabled, 2 Default, 3 Addressed, 4 Configured
+static u64[48] xx_sl_port
+static u64[48] xx_sl_dev                       // the device (ud_*), + 1
+static u64[48] xx_sl_out                       // the output device context (from DCBAA)
+// [(c * 16 + s) * 32 + dci] (§6.2.3: Endpoint State 0 Disabled, 1 Running,
+// 2 Halted, 3 Stopped, 4 Error)
+static u64[1536] xx_ep_state
+static u64[1536] xx_ep_deq
+static u64[1536] xx_ep_ccs
+static u64[1536] xx_ep_mps
+static u64[1536] xx_ep_type                    // the Endpoint Context's EP Type (§6.2.3: 4 control, 7 interrupt IN)
+static u64[1536] xx_ep_setup                   // EP0: the TD in progress -- its SETUP packet and Data stage,
+static u64[1536] xx_ep_dtrb                    // kept with the endpoint, so a TD rung across two doorbells
+static u64[1536] xx_ep_dptr                    // (or re-run after Reset Endpoint) keeps them
+static u64[1536] xx_ep_dlen
+static u64[1536] xx_ep_dctl
+fn xx_si(uint64 c, uint64 s) -> uint64 { return c * XX_SLOTS + s }
+fn xx_ei(uint64 c, uint64 s, uint64 dci) -> uint64 { return (c * XX_SLOTS + s) * 32 + dci }
+fn xx_csz(uint64 c) -> uint64 { if ((xx_cfg(c, XXC_HCC1) >> 2) & 1) != 0 { return 64 }  return 32 }
+static u64[3] xx_bar_fixed                     // a platform-placed BAR0 (g815); 0: the record's PCI header holds it
+static u64[3] xx_legsup                        // USBLEGSUP and USBLEGCTLSTS (§7.1.1, §7.1.2)
+static u64[3] xx_legctl
+// --xhci-ebs= (D1 §5.1: the laptop's state after ExitBootServices is
+// unmeasured, so there is no default): 0 not given, 1 halted (edk2's
+// XhcExitBootService: halted, both semaphores clear), 2 running (AMI-style:
+// running, BIOS-owned, no SMI armed).
+static uint64 xx_ebs_mode = 0
+// --xhci-variant= (g815): one adversarial variant a run. 1 late (the BIOS
+// releases ownership 900 ms after the request, inside D1's 1 s), 2 never,
+// 3 csz1 (80:14.0's HCCPARAMS1.CSZ 1: 64-byte contexts; the laptop's is 0),
+// 4 mps8 and 5 lowspeed (the keyboard: src/morgana-usb.kr), 6 psi (80:14.0's
+// USB2 PSI table with non-default IDs), 7 stall (the keyboard STALLs its
+// first SET_IDLE).
+static uint64 xx_variant = 0
+static u64[3] xx_rel_at                        // the step the BIOS clears BIOS-owned at; 0 none
+static u64[3] xx_fw_ring                       // the 'running' firmware's interrupt ring
+static uint64 xx_fw_said = 0
+// --xhci-bmecut= (g815): what a RUNNING controller does when its bus mastering
+// is cut (D1 X2a) -- unmeasured (D1 §5.2, R5), so no default: 1 hse (at its next
+// DMA attempt, HSE, and it clears R/S itself: xHCI §5.4.2's HSE), 2 quiet (it
+// runs on; its DMA goes nowhere).
+static uint64 xx_bmecut_mode = 0
+static u64[3] xx_hse_at                        // the step HSE comes at; 0 none
+
+fn xx_cfg(uint64 c, uint64 f) -> uint64 { return load64(xx_cfgp[c] + f) }
+
+// --- PCI configuration (the multiboot machine's 00:06.0) ---------------------------
+fn xx_pcibyte(uint64 c, uint64 o) -> uint64 { return load8(xx_cfg(c, XXC_CFG) + o) }
+fn xx_command(uint64 c) -> uint64 { return load16(xx_cfg(c, XXC_CFG) + 4) }
+fn xx_bar(uint64 c) -> uint64 {
+    if xx_bar_fixed[c] != 0 { return xx_bar_fixed[c] }
+    uint64 h = xx_cfg(c, XXC_CFG)
+    return (load32(h + 0x10) & 0xFFFFFFF0) | (load32(h + 0x14) << 32)
+}
+// The controller whose config space `addr` (a CF8 value) selects, + 1; or 0.
+fn xx_pci_is(uint64 addr) -> uint64 {
+    if (addr & 0x80000000) == 0 { return 0 }
+    uint64 c = 0
+    while c < xx_n {
+        if xx_cfg(c, XXC_CFG) != 0 && ((addr >> 8) & 0xFFFF) == xx_cfg(c, XXC_DEVFN) { return c + 1 }
+        c = c + 1
+    }
+    return 0
+}
+fn xx_pci_rd(uint64 c, uint64 reg, uint64 size) -> uint64 {
+    if reg + size > 256 { return 0xFFFFFFFF }
+    uint64 h = xx_cfg(c, XXC_CFG)
+    if size == 1 { return load8(h + reg) }
+    if size == 2 { return load16(h + reg) }
+    return load32(h + reg) & 0xFFFFFFFF
+}
+// Writable bits take the write; the rest keep their value (PCI 3.0 §6.1).
+fn xx_pci_wr(uint64 c, uint64 reg, uint64 size, uint64 v) {
+    if reg + size > 256 { return }
+    uint64 h = xx_cfg(c, XXC_CFG)
+    uint64 m = xx_cfg(c, XXC_CFGW)
+    uint64 old = load16(h + 4)
+    uint64 i = 0
+    while i < size {
+        uint64 wm = load8(m + reg + i)
+        store8(h + reg + i, (load8(h + reg + i) & (0xFF ^ wm)) | (((v >> (i * 8)) & 0xFF) & wm))
+        i = i + 1
+    }
+    if load16(h + 4) != old { xx_command_written(c, old, load16(h + 4)) }
+    if xe_devlog != 0 { xe_msg("xhci: config write ")  xe_msg_hex(reg)  xe_msg(" = ")  xe_msg_hex(v)  xe_msg("\n") }
+}
+// PCI COMMAND changed (the multiboot machine's header, or g815's through
+// xe_g815_cfg_wr). Bus mastering cut from a RUNNING controller (D1 X2a): what
+// a controller does then is unmeasured, so --xhci-bmecut= says. hse: a running
+// controller fetches from memory every 1 ms frame -- PROVISIONAL(P-038) -- and
+// that first refused DMA is a Host System Error: USBSTS.HSE, and the
+// controller clears R/S itself and halts (§5.4.2's HSE; PROVISIONAL(P-039) that
+// the laptop's does this). quiet: it runs on, its DMA dropped (xx_dma_*).
+fn xx_command_written(uint64 c, uint64 old, uint64 new) {
+    if (old & 4) == 0 || (new & 4) != 0 { return }
+    if (xx_usbcmd[c] & 1) == 0 || (xx_usbsts[c] & 1) != 0 { return }
+    if xx_cfg(c, XXC_G815) == 0 { return }             // QEMU's: its DMA is dropped (xx_dma_*), its doorbells stopped
+    if xx_bmecut_mode == 0 {
+        xx_refuse("bus mastering cut from a running xHCI: what it does is unmeasured, choose --xhci-bmecut=hse or --xhci-bmecut=quiet (D1 §5.2)")
+        return
+    }
+    if xx_bmecut_mode == 1 { xx_hse_at[c] = xe_steps + xe_steps_at(1000000, 1000000000) }
+}
+
+// --- DMA ------------------------------------------------------------------------------
+// Into RAM only: anything else is stop 20 (never host memory, never zeros
+// passed off as data). While COMMAND.BME is clear the controller cannot reach
+// memory (PCI 3.0 §6.2.2): reads give 0 and writes are dropped, logged.
+static uint64 xx_dma_c = 0                     // the controller doing the DMA
+fn xx_bme(uint64 c) -> uint64 {
+    if xx_cfg(c, XXC_CFG) == 0 { return (xe_g815_command(xx_cfg(c, XXC_KEY)) >> 2) & 1 }
+    return (xx_command(c) >> 2) & 1
+}
+fn xx_dma_rd(uint64 c, uint64 a, uint64 n, uint64 what) -> uint64 {
+    if xe_in_ram(a, n) == 0 { xx_refuse(what)  return 0 }
+    if xx_bme(c) == 0 { xe_dlog("xhci: a DMA read with bus mastering off, dropped", a, n)  return 0 }
+    uint64 v = 0
+    uint64 i = 0
+    while i < n { v = v | (load8(xe_mem + a + i) << (i * 8))  i = i + 1 }
+    return v
+}
+fn xx_dma_wr(uint64 c, uint64 a, uint64 n, uint64 v, uint64 what) {
+    if xe_in_ram(a, n) == 0 { xx_refuse(what)  return }
+    if xx_bme(c) == 0 { xe_dlog("xhci: a DMA write with bus mastering off, dropped", a, n)  return }
+    uint64 i = 0
+    while i < n { store8(xe_mem + a + i, (v >> (i * 8)) & 255)  i = i + 1 }
+}
+
+// --- events (§4.9.4, §6.4.2) ------------------------------------------------------------
+// Post one event TRB at the event ring's enqueue with the producer cycle;
+// IMAN.IP and USBSTS.EINT follow (§4.17.2). The ring's fullness is Task 6's.
+fn xx_event(uint64 c, uint64 p, uint64 st, uint64 ctl) {
+    if xx_er_ok[c] == 0 {
+        xx_refuse("an event with no event ring segment table taken (§4.9.4: ERSTBA)")
+        return
+    }
+    // FULL (§4.9.4): the enqueue one short of the dequeue the driver last wrote
+    // to ERDP. The last free entry takes an Event Ring Full Error (a Host
+    // Controller Event, cc 21); events after it are lost until ERDP moves --
+    // the spec stops the event generators there; this model drops what they
+    // would have posted and says so in --devlog (the model's choice, PROVISIONAL(P-027)).
+    uint64 dq = ((xx_erdp[c] & 0xFFFFFFFFFFFFFFF0) - xx_er_seg[c]) / 16
+    uint64 nx = xx_er_i[c] + 1
+    if nx == xx_er_size[c] { nx = 0 }
+    if xx_er_full[c] != 0 {
+        if nx == dq || xx_er_i[c] == dq { xe_dlog("xhci: an event lost to a full event ring", p, ctl)  return }
+        xx_er_full[c] = 0
+    }
+    if nx == dq {
+        xx_er_full[c] = 1
+        p = 0  st = 21 << 24  ctl = 37 << 10
+    }
+    uint64 t = xx_er_seg[c] + xx_er_i[c] * 16
+    xx_dma_wr(c, t, 8, p, "DMA outside RAM (an event TRB, §4.9.4)")
+    xx_dma_wr(c, t + 8, 4, st, "DMA outside RAM (an event TRB, §4.9.4)")
+    xx_dma_wr(c, t + 12, 4, (ctl & 0xFFFFFFFE) | xx_er_pcs[c], "DMA outside RAM (an event TRB, §4.9.4)")
+    xx_er_i[c] = xx_er_i[c] + 1
+    if xx_er_i[c] == xx_er_size[c] { xx_er_i[c] = 0  xx_er_pcs[c] = xx_er_pcs[c] ^ 1 }
+    xx_iman[c] = xx_iman[c] | 1
+    xx_usbsts[c] = xx_usbsts[c] | 8
+    xx_erdp[c] = xx_erdp[c] | 8                        // Event Handler Busy (§5.5.2.3.3)
+}
+// A Command Completion Event (§6.4.2.2): the command TRB's address, its code,
+// its slot.
+fn xx_cmd_done(uint64 c, uint64 trb, uint64 cc, uint64 slot) {
+    xx_event(c, trb, cc << 24, (slot << 24) | (33 << 10))
+}
+// Take the ERST (§6.5): one segment, its base 64-byte aligned, 16..4096 TRBs.
+fn xx_erst_take(uint64 c) {
+    if xx_erstsz[c] != 1 {
+        xx_refuse("an event ring segment table of other than one segment (one interrupter, one segment: the model's scope)")
+        return
+    }
+    uint64 b = xx_erstba[c] & 0xFFFFFFFFFFFFFFC0
+    uint64 seg = xx_dma_rd(c, b, 8, "DMA outside RAM (the event ring segment table, §6.5)")
+    uint64 sz = xx_dma_rd(c, b + 8, 4, "DMA outside RAM (the event ring segment table, §6.5)") & 0xFFFF
+    if xe_halt != 0 { return }
+    if (seg & 63) != 0 || sz < 16 || sz > 4096 {
+        xx_refuse("an event ring segment not 64-byte aligned or not 16-4096 TRBs (§6.5)")
+        return
+    }
+    xx_er_seg[c] = seg
+    xx_er_size[c] = sz
+    xx_er_full[c] = 0
+    xx_er_i[c] = 0
+    xx_er_pcs[c] = 1
+    xx_er_ok[c] = 1
+}
+
+// --- the command ring (§4.6, §4.9.3) ------------------------------------------------------
+// Run commands from the dequeue pointer while their cycle bit matches the
+// consumer cycle state, following Link TRBs (Toggle Cycle flips it).
+fn xx_cmd_ring(uint64 c) {
+    if (xx_usbcmd[c] & 1) == 0 { return }
+    uint64 guard = 0
+    while xe_halt == 0 && guard < 4096 {
+        uint64 t = xx_cr_dq[c]
+        uint64 ctl = xx_dma_rd(c, t + 12, 4, "DMA outside RAM (the command ring, §4.9.3)")
+        if xe_halt != 0 { return }
+        if (ctl & 1) != xx_cr_ccs[c] { return }
+        xx_crr[c] = 1
+        uint64 ty = (ctl >> 10) & 63
+        uint64 p = xx_dma_rd(c, t, 8, "DMA outside RAM (the command ring, §4.9.3)")
+        if ty == 6 {                                       // Link (§6.4.4.1)
+            if (ctl & 2) != 0 { xx_cr_ccs[c] = xx_cr_ccs[c] ^ 1 }
+            xx_cr_dq[c] = p & 0xFFFFFFFFFFFFFFF0
+        } else {
+            xx_cr_dq[c] = t + 16
+            if ty == 23 { xx_cmd_done(c, t, 1, 0) }        // No Op (§4.6.2): Success
+            else { if ty == 9 { xx_enable_slot(c, t) }
+            else { if ty == 11 { xx_address_device(c, t, p, ctl) }
+            else { if ty == 13 { xx_evaluate_context(c, t, p, ctl) }
+            else { if ty == 12 { xx_configure_endpoint(c, t, p, ctl) }
+            else { if ty == 15 { xx_stop_endpoint(c, t, ctl) }
+            else { if ty == 17 { xx_reset_device(c, t, ctl) }
+            else { if ty == 14 { xx_reset_endpoint(c, t, ctl) }
+            else { if ty == 10 { xx_disable_slot(c, t, ctl) }
+            else { if ty == 16 { xx_set_tr_dequeue(c, t, p, ctl) }
+            else { if ty < 9 || ty > 23 { xx_cmd_done(c, t, 5, 0) }    // not a command TRB type: TRB Error (§4.6, §6.4.6)
+            else {
+                xx_refuse("a command this model does not have yet")
+                return
+            } } } } } } } } } } }
+        }
+        guard = guard + 1
+    }
+}
+
+// --- slots: Enable Slot, Address Device, Evaluate Context (§4.6.3-7) -----------------------
+fn xx_maxslots(uint64 c) -> uint64 { return xx_config[c] & 0xFF }
+// Enable Slot (§4.6.3): the lowest Disabled slot up to MaxSlotsEn; none: No
+// Slots Available (cc 9).
+fn xx_enable_slot(uint64 c, uint64 t) {
+    if xx_maxslots(c) >= XX_SLOTS { xx_refuse("CONFIG.MaxSlotsEn above 15 (the model keeps 15 slots)")  return }
+    uint64 s = 1
+    while s <= xx_maxslots(c) {
+        if xx_sl_state[xx_si(c, s)] == 0 {
+            xx_sl_state[xx_si(c, s)] = 1
+            uint64 e = 0
+            while e < 32 { xx_ep_state[xx_ei(c, s, e)] = 0  e = e + 1 }
+            xx_cmd_done(c, t, 1, s)
+            return
+        }
+        s = s + 1
+    }
+    xx_cmd_done(c, t, 9, 0)
+}
+// The slot a command names (control bits 31:24), or 0 when it is not enabled:
+// Slot Not Enabled Error (cc 11) is then posted.
+fn xx_cmd_slot(uint64 c, uint64 t, uint64 ctl) -> uint64 {
+    uint64 s = (ctl >> 24) & 0xFF
+    if s == 0 || s > xx_maxslots(c) || s >= XX_SLOTS || xx_sl_state[xx_si(c, s)] == 0 {
+        xx_cmd_done(c, t, 11, s)
+        return 0
+    }
+    return s
+}
+fn xx_r32(uint64 c, uint64 a) -> uint64 { return xx_dma_rd(c, a, 4, "DMA outside RAM (a device or input context, §6.2)") }
+fn xx_w32(uint64 c, uint64 a, uint64 v) { xx_dma_wr(c, a, 4, v & 0xFFFFFFFF, "DMA outside RAM (an output device context, §6.2.1)") }
+// The output Slot Context and EP0's Endpoint Context, from what the slot
+// holds: the input context's words, the state the controller owns.
+fn xx_out_slot(uint64 c, uint64 s, uint64 in_slot, uint64 st, uint64 addr) {
+    uint64 o = xx_sl_out[xx_si(c, s)]
+    xx_w32(c, o, xx_r32(c, in_slot))
+    xx_w32(c, o + 4, xx_r32(c, in_slot + 4))
+    xx_w32(c, o + 8, xx_r32(c, in_slot + 8))
+    xx_w32(c, o + 12, (st << 27) | addr)
+}
+fn xx_out_ep(uint64 c, uint64 s, uint64 dci) {
+    uint64 o = xx_sl_out[xx_si(c, s)] + dci * xx_csz(c)
+    uint64 e = xx_ei(c, s, dci)
+    xx_w32(c, o, xx_ep_state[e])
+    xx_w32(c, o + 4, (xx_r32(c, o + 4) & 0xFFFF) | (xx_ep_mps[e] << 16))
+    xx_w32(c, o + 8, (xx_ep_deq[e] & 0xFFFFFFF0) | xx_ep_ccs[e])
+    xx_w32(c, o + 12, xx_ep_deq[e] >> 32)
+}
+// Address Device (§4.6.5). The Input Control Context must add exactly A0 and
+// A1 and drop nothing -- else TRB Error (cc 5), QEMU's answer (hcd-xhci.c
+// xhci_address_slot); §4.6.5 says Parameter Error, a divergence the
+// comparison cannot see and EMULATOR.md declares. The Slot Context's root port
+// must hold a device (else TRB Error, QEMU's). BSR 1: Default, address 0, no
+// request on the bus. BSR 0: SET_ADDRESS (the slot ID, as QEMU), Addressed;
+// in Addressed or Configured already: Context State Error (cc 19).
+fn xx_address_device(uint64 c, uint64 t, uint64 p, uint64 ctl) {
+    uint64 s = xx_cmd_slot(c, t, ctl)
+    if s == 0 { return }
+    uint64 si = xx_si(c, s)
+    uint64 ic = p & 0xFFFFFFFFFFFFFFF0
+    uint64 cs = xx_csz(c)
+    uint64 bsr = (ctl >> 9) & 1
+    if xx_r32(c, ic) != 0 || xx_r32(c, ic + 4) != 3 { xx_cmd_done(c, t, 5, s)  return }
+    if xe_halt != 0 { return }
+    if xx_sl_state[si] >= 3 { xx_cmd_done(c, t, 19, s)  return }
+    uint64 port = (xx_r32(c, ic + cs + 4) >> 16) & 0xFF
+    if port == 0 || port > xx_nports(c) || xx_portdev(c, port) == 0 { xx_cmd_done(c, t, 5, s)  return }
+    // SET_ADDRESS needs an enabled port: none, USB Transaction Error (§4.6.5)
+    if bsr == 0 && (xx_portsc[c * XX_PORTS + port - 1] & 2) == 0 { xx_cmd_done(c, t, 4, s)  return }
+    if xx_mps_legal(xx_portdev(c, port) - 1, (xx_r32(c, ic + 2 * cs + 4) >> 16) & 0xFFFF) == 0 { xx_cmd_done(c, t, 17, s)  return }
+    uint64 out = xx_dma_rd(c, xx_dcbaap[c] + s * 8, 8, "DMA outside RAM (the DCBAA, §6.1)")
+    if xe_halt != 0 { return }
+    if out == 0 || (out & 63) != 0 { xx_refuse("Address Device with no 64-byte aligned output context in the DCBAA (§6.1)")  return }
+    uint64 ep0 = ic + 2 * cs
+    uint64 e = xx_ei(c, s, 1)
+    xx_sl_out[si] = out
+    xx_sl_port[si] = port
+    xx_sl_dev[si] = xx_portdev(c, port)
+    xx_ep_mps[e] = (xx_r32(c, ep0 + 4) >> 16) & 0xFFFF
+    xx_ep_type[e] = 4
+    uint64 dq = xx_r32(c, ep0 + 8) | (xx_r32(c, ep0 + 12) << 32)
+    xx_ep_deq[e] = dq & 0xFFFFFFFFFFFFFFF0
+    xx_ep_ccs[e] = dq & 1
+    xx_ep_state[e] = 1
+    uint64 addr = 0
+    xx_sl_state[si] = 2
+    if bsr == 0 {
+        addr = s
+        ud_control(xx_sl_dev[si] - 1, (s << 16) | (5 << 8), 0, 0, xx_ep_mps[e])
+        xx_sl_state[si] = 3
+    }
+    xx_out_slot(c, s, ic + cs, xx_sl_state[si] - 1, addr)
+    // the output EP0 context: the input's words, the state and dequeue ours
+    uint64 o = out + cs
+    xx_w32(c, o + 4, xx_r32(c, ep0 + 4))
+    xx_w32(c, o + 16, xx_r32(c, ep0 + 16))
+    xx_out_ep(c, s, 1)
+    xx_cmd_done(c, t, 1, s)
+}
+// An EP0 Max Packet Size legal at the device's speed (USB 2.0 §5.5.3; xHCI
+// §6.2.3): low 8; full 8, 16, 32 or 64; high 64; super 512. Anything else is a
+// Parameter Error (cc 17) from Address Device and Evaluate Context.
+fn xx_mps_legal(uint64 d, uint64 m) -> uint64 {
+    uint64 sp = ud_speed(d)
+    if sp == 2 { return m == 8 }
+    if sp == 1 { return m == 8 || m == 16 || m == 32 || m == 64 }
+    if sp == 3 { return m == 64 }
+    return m == 512
+}
+// Evaluate Context (§4.6.7): A0 and/or A1, nothing dropped (else TRB Error,
+// as above); on a slot past Enabled (else Context State Error). A1 takes EP0's
+// Max Packet Size.
+fn xx_evaluate_context(uint64 c, uint64 t, uint64 p, uint64 ctl) {
+    uint64 s = xx_cmd_slot(c, t, ctl)
+    if s == 0 { return }
+    uint64 ic = p & 0xFFFFFFFFFFFFFFF0
+    uint64 cs = xx_csz(c)
+    uint64 add = xx_r32(c, ic + 4)
+    if xx_r32(c, ic) != 0 || add == 0 || (add & 0xFFFFFFFC) != 0 { xx_cmd_done(c, t, 5, s)  return }
+    if xx_sl_state[xx_si(c, s)] < 2 { xx_cmd_done(c, t, 19, s)  return }
+    if (add & 2) != 0 {
+        uint64 e = xx_ei(c, s, 1)
+        uint64 nm = (xx_r32(c, ic + 2 * cs + 4) >> 16) & 0xFFFF
+        if xx_mps_legal(xx_sl_dev[xx_si(c, s)] - 1, nm) == 0 { xx_cmd_done(c, t, 17, s)  return }
+        xx_ep_mps[e] = nm
+        xx_out_ep(c, s, 1)
+    }
+    xx_cmd_done(c, t, 1, s)
+}
+
+// --- transfers (§4.11) ------------------------------------------------------------------
+static u8[65536] xx_xbuf                       // a control transfer's data, host side
+fn xx_xfer_event(uint64 c, uint64 s, uint64 dci, uint64 trb, uint64 cc, uint64 resid) {
+    xx_event(c, trb, (cc << 24) | (resid & 0xFFFFFF), (s << 24) | (dci << 16) | (32 << 10))
+}
+// A slot's doorbell (§5.6): DB Target is the endpoint's DCI. A doorbell for an
+// endpoint that is Disabled is undefined (§4.7) -- the model's refusal,
+// PROVISIONAL(P-025); QEMU ignores it.
+fn xx_slot_doorbell(uint64 c, uint64 s, uint64 v) {
+    uint64 dci = v & 0xFF
+    if s >= XX_SLOTS || dci == 0 || dci > 31 || xx_sl_state[xx_si(c, s)] < 2 || xx_ep_state[xx_ei(c, s, dci)] == 0 {
+        xx_refuse("a doorbell for a disabled slot or endpoint (§4.7: undefined; the model's choice, P-025)")
+        return
+    }
+    // a Stopped endpoint's doorbell sets it Running (§4.8.3); a Halted one's
+    // is ignored until Reset Endpoint (§4.7)
+    if xx_ep_state[xx_ei(c, s, dci)] == 3 { xx_ep_state[xx_ei(c, s, dci)] = 1 }
+    if xx_ep_state[xx_ei(c, s, dci)] != 1 { xe_dlog("xhci: a doorbell for an endpoint not Running, ignored (§4.7)", s, dci)  return }
+    if dci == 1 { xx_ep0_run(c, s)  return }
+    xx_intr_run(c, s, dci)
+}
+
+// Configure Endpoint (§4.6.6), adding endpoints: on an Addressed or Configured
+// slot (else Context State Error, cc 19); Deconfigure and dropped endpoints
+// are not modelled. Each added endpoint (A2..A31) takes its Endpoint
+// Context: EP Type, Max Packet Size, the ring's dequeue and DCS, Interval.
+// Only interrupt IN (type 7) is modelled -- a boot keyboard's.
+fn xx_configure_endpoint(uint64 c, uint64 t, uint64 p, uint64 ctl) {
+    uint64 s = xx_cmd_slot(c, t, ctl)
+    if s == 0 { return }
+    if ((ctl >> 9) & 1) != 0 { xx_refuse("Configure Endpoint with Deconfigure (§4.6.6): not modelled")  return }
+    uint64 si = xx_si(c, s)
+    if xx_sl_state[si] < 3 { xx_cmd_done(c, t, 19, s)  return }
+    uint64 ic = p & 0xFFFFFFFFFFFFFFF0
+    uint64 cs = xx_csz(c)
+    uint64 drop = xx_r32(c, ic)
+    uint64 add = xx_r32(c, ic + 4)
+    if xe_halt != 0 { return }
+    if drop != 0 { xx_refuse("Configure Endpoint dropping endpoints (§4.6.6): not modelled")  return }
+    if (add & 2) != 0 { xx_cmd_done(c, t, 5, s)  return }               // A1 (EP0) may not be added here (§6.2.5.1)
+    uint64 dci = 2
+    while dci < 32 {
+        if ((add >> dci) & 1) != 0 {
+            uint64 ec = ic + (dci + 1) * cs
+            uint64 ty = (xx_r32(c, ec + 4) >> 3) & 7
+            if ty != 7 { xx_refuse("Configure Endpoint with an endpoint other than interrupt IN (the model's scope)")  return }
+            uint64 e = xx_ei(c, s, dci)
+            xx_ep_type[e] = ty
+            xx_ep_mps[e] = (xx_r32(c, ec + 4) >> 16) & 0xFFFF
+            uint64 dq = xx_r32(c, ec + 8) | (xx_r32(c, ec + 12) << 32)
+            xx_ep_deq[e] = dq & 0xFFFFFFFFFFFFFFF0
+            xx_ep_ccs[e] = dq & 1
+            xx_ep_state[e] = 1
+            uint64 o = xx_sl_out[si] + dci * cs
+            xx_w32(c, o + 4, xx_r32(c, ec + 4))
+            xx_w32(c, o + 16, xx_r32(c, ec + 16))
+            xx_w32(c, o, xx_r32(c, ec) & 0xFFFFFFF8)
+            xx_out_ep(c, s, dci)
+            xx_w32(c, o, (xx_r32(c, ec) & 0xFFFFFFF8) | 1)
+        }
+        dci = dci + 1
+    }
+    xx_sl_state[si] = 4
+    if (add & 1) != 0 { xx_out_slot(c, s, ic + cs, 3, s) }
+    xx_cmd_done(c, t, 1, s)
+}
+// Stop Endpoint (§4.6.9): a Running endpoint to Stopped; a TRB it was holding
+// gets a Transfer Event, Stopped (cc 26), nothing moved (as QEMU's
+// xhci_ep_nuke_xfers reports an in-flight packet). Not Running: Context State
+// Error.
+fn xx_stop_endpoint(uint64 c, uint64 t, uint64 ctl) {
+    uint64 s = xx_cmd_slot(c, t, ctl)
+    if s == 0 { return }
+    uint64 dci = (ctl >> 16) & 31
+    uint64 e = xx_ei(c, s, dci)
+    if dci == 0 || xx_ep_state[e] != 1 { xx_cmd_done(c, t, 19, s)  return }
+    uint64 tr = xx_ep_deq[e]
+    uint64 tc = xx_dma_rd(c, tr + 12, 4, "DMA outside RAM (a transfer ring, §4.9.2)")
+    if dci != 1 && (tc & 1) == xx_ep_ccs[e] && ((tc >> 10) & 63) == 1 {
+        uint64 len = xx_dma_rd(c, tr + 8, 4, "DMA outside RAM (a transfer ring, §4.9.2)") & 0x1FFFF
+        xx_xfer_event(c, s, dci, tr, 26, len)
+    }
+    xx_ep_state[e] = 3
+    xx_out_ep(c, s, dci)
+    xx_cmd_done(c, t, 1, s)
+}
+// Disable Slot (§4.6.4): an enabled slot back to Disabled, every endpoint
+// with it.
+fn xx_disable_slot(uint64 c, uint64 t, uint64 ctl) {
+    uint64 s = xx_cmd_slot(c, t, ctl)
+    if s == 0 { return }
+    xx_sl_state[xx_si(c, s)] = 0
+    uint64 dci = 0
+    while dci < 32 { xx_ep_state[xx_ei(c, s, dci)] = 0  dci = dci + 1 }
+    xx_cmd_done(c, t, 1, s)
+}
+// Reset Device (§4.6.11): an Addressed or Configured slot back to Default,
+// address 0, every endpoint but EP0 Disabled. Else Context State Error.
+fn xx_reset_device(uint64 c, uint64 t, uint64 ctl) {
+    uint64 s = xx_cmd_slot(c, t, ctl)
+    if s == 0 { return }
+    uint64 si = xx_si(c, s)
+    if xx_sl_state[si] < 3 { xx_cmd_done(c, t, 19, s)  return }
+    uint64 dci = 2
+    while dci < 32 { xx_ep_state[xx_ei(c, s, dci)] = 0  dci = dci + 1 }
+    xx_sl_state[si] = 2
+    uint64 o = xx_sl_out[si]
+    xx_w32(c, o, (xx_r32(c, o) & 0x07FFFFFF) | (1 << 27))
+    xx_w32(c, o + 12, 1 << 27)
+    xx_cmd_done(c, t, 1, s)
+}
+// An interrupt-IN endpoint's ring (§4.11.2.3, §4.14): Normal TRBs, each
+// filled from the device when it has a report (NAK leaves the TRB waiting).
+// Short (ISP or IOC): cc 13 with the residue; full with IOC: Success.
+fn xx_intr_run(uint64 c, uint64 s, uint64 dci) {
+    uint64 e = xx_ei(c, s, dci)
+    uint64 d = xx_sl_dev[xx_si(c, s)] - 1
+    uint64 guard = 0
+    while xe_halt == 0 && guard < 64 && xx_ep_state[e] == 1 {
+        guard = guard + 1
+        uint64 t = xx_ep_deq[e]
+        uint64 ctl = xx_dma_rd(c, t + 12, 4, "DMA outside RAM (a transfer ring, §4.9.2)")
+        if xe_halt != 0 { return }
+        if (ctl & 1) != xx_ep_ccs[e] { return }
+        uint64 ty = (ctl >> 10) & 63
+        uint64 prm = xx_dma_rd(c, t, 8, "DMA outside RAM (a transfer ring, §4.9.2)")
+        if ty == 6 {
+            if (ctl & 2) != 0 { xx_ep_ccs[e] = xx_ep_ccs[e] ^ 1 }
+            xx_ep_deq[e] = prm & 0xFFFFFFFFFFFFFFF0
+        } else {
+            if ty != 1 { xx_xfer_event(c, s, dci, t, 5, 0)  xx_ep_deq[e] = t + 16  return }
+            uint64 len = xx_dma_rd(c, t + 8, 4, "DMA outside RAM (a transfer ring, §4.9.2)") & 0x1FFFF
+            if len > 0x10000 { xx_xfer_event(c, s, dci, t, 5, 0)  xx_ep_deq[e] = t + 16  return }   // as EP0's (P-026)
+            uint64 got = ud_intr_in(d, dci / 2, xx_xbuf, len)
+            if got == UD_NAK { return }
+            uint64 k = 0
+            while k < got { xx_dma_wr(c, prm + k, 1, load8(xx_xbuf + k), "DMA outside RAM (a data buffer)")  k = k + 1 }
+            // said on stderr once, --devlog or not: the fact the 'running' row asserts
+            if xx_fw_ring[c] != 0 && t >= xx_fw_ring[c] && t < xx_fw_ring[c] + 0x1000 && xx_fw_said == 0 {
+                xx_fw_said = 1
+                xe_msg("xhci: firmware TRB completed into boot-services memory (a key the firmware's armed transfer took before the driver halted the controller)\n")
+            }
+            xx_ep_deq[e] = t + 16
+            if got < len && (ctl & 0x24) != 0 { xx_xfer_event(c, s, dci, t, 13, len - got) }
+            else { if (ctl & 0x20) != 0 { xx_xfer_event(c, s, dci, t, 1, 0) } }
+        }
+    }
+}
+// Every running interrupt endpoint, polled (xx_poll's cadence).
+fn xx_intr_tick(uint64 c) {
+    if (xx_usbcmd[c] & 1) == 0 { return }
+    uint64 s = 1
+    while s < XX_SLOTS {
+        if xx_sl_state[xx_si(c, s)] == 4 {
+            uint64 dci = 2
+            while dci < 32 {
+                if xx_ep_state[xx_ei(c, s, dci)] == 1 && xx_ep_type[xx_ei(c, s, dci)] == 7 { xx_intr_run(c, s, dci) }
+                dci = dci + 1
+            }
+        }
+        s = s + 1
+    }
+}
+// A STALL (§4.8.3, §4.10.2.1): Stall Error (cc 6) on the TRB the device
+// stalled, the endpoint Halted, its dequeue left on that TRB. Nothing more
+// runs there until Reset Endpoint and Set TR Dequeue Pointer.
+fn xx_ep0_stall(uint64 c, uint64 s, uint64 trb, uint64 resid) {
+    uint64 e = xx_ei(c, s, 1)
+    xx_xfer_event(c, s, 1, trb, 6, resid)
+    xx_ep_state[e] = 2
+    xx_ep_deq[e] = trb
+    xx_out_ep(c, s, 1)
+}
+// Reset Endpoint (§4.6.8): a Halted endpoint to Stopped; on any other state,
+// Context State Error.
+fn xx_reset_endpoint(uint64 c, uint64 t, uint64 ctl) {
+    uint64 s = xx_cmd_slot(c, t, ctl)
+    if s == 0 { return }
+    uint64 dci = (ctl >> 16) & 31
+    uint64 e = xx_ei(c, s, dci)
+    if dci == 0 || xx_ep_state[e] != 2 { xx_cmd_done(c, t, 19, s)  return }
+    xx_ep_state[e] = 3
+    xx_out_ep(c, s, dci)
+    xx_cmd_done(c, t, 1, s)
+}
+// Set TR Dequeue Pointer (§4.6.10): on a Stopped (or Error) endpoint, the new
+// dequeue and its DCS; else Context State Error.
+fn xx_set_tr_dequeue(uint64 c, uint64 t, uint64 p, uint64 ctl) {
+    uint64 s = xx_cmd_slot(c, t, ctl)
+    if s == 0 { return }
+    uint64 dci = (ctl >> 16) & 31
+    uint64 e = xx_ei(c, s, dci)
+    if dci == 0 || (xx_ep_state[e] != 3 && xx_ep_state[e] != 4) { xx_cmd_done(c, t, 19, s)  return }
+    xx_ep_deq[e] = p & 0xFFFFFFFFFFFFFFF0
+    xx_ep_ccs[e] = p & 1
+    xx_out_ep(c, s, dci)
+    xx_cmd_done(c, t, 1, s)
+}
+// EP0's ring (§4.11.2.2): TDs of Setup (IDT, 8 bytes), an optional Data stage
+// and a Status stage, run when the Status TRB is reached. The data moves
+// through ud_control. A Data stage that moves less than its length is a Short
+// Packet (cc 13, the residue) when it asks for an event (ISP or IOC); IOC on
+// any TRB is an event with Success.
+fn xx_ep0_run(uint64 c, uint64 s) {
+    uint64 e = xx_ei(c, s, 1)
+    uint64 d = xx_sl_dev[xx_si(c, s)] - 1
+    uint64 setup = xx_ep_setup[e]
+    uint64 da_trb = xx_ep_dtrb[e]
+    uint64 da_ptr = xx_ep_dptr[e]
+    uint64 da_len = xx_ep_dlen[e]
+    uint64 da_ctl = xx_ep_dctl[e]
+    uint64 guard = 0
+    while xe_halt == 0 && guard < 1024 {
+        guard = guard + 1
+        uint64 t = xx_ep_deq[e]
+        uint64 ctl = xx_dma_rd(c, t + 12, 4, "DMA outside RAM (a transfer ring, §4.9.2)")
+        if xe_halt != 0 { return }
+        if (ctl & 1) != xx_ep_ccs[e] {
+            xx_ep_setup[e] = setup  xx_ep_dtrb[e] = da_trb  xx_ep_dptr[e] = da_ptr  xx_ep_dlen[e] = da_len  xx_ep_dctl[e] = da_ctl
+            return
+        }
+        uint64 ty = (ctl >> 10) & 63
+        uint64 prm = xx_dma_rd(c, t, 8, "DMA outside RAM (a transfer ring, §4.9.2)")
+        uint64 sts = xx_dma_rd(c, t + 8, 4, "DMA outside RAM (a transfer ring, §4.9.2)")
+        if ty == 6 {
+            if (ctl & 2) != 0 { xx_ep_ccs[e] = xx_ep_ccs[e] ^ 1 }
+            xx_ep_deq[e] = prm & 0xFFFFFFFFFFFFFFF0
+        } else {
+            xx_ep_deq[e] = t + 16
+            if ty == 2 {
+                if (ctl & 0x40) == 0 || (sts & 0x1FFFF) != 8 { xx_xfer_event(c, s, 1, t, 5, 0)  return }
+                setup = prm  da_trb = 0
+                if (ctl & 0x20) != 0 { xx_xfer_event(c, s, 1, t, 1, 0) }
+            } else { if ty == 3 {
+                da_trb = t  da_ptr = prm  da_len = sts & 0x1FFFF  da_ctl = ctl
+                // TRB Transfer Length's limit is 64 KiB (§4.11.2.2, §6.4.1.1); the field
+                // holds 17 bits, and a larger value is the model's TRB Error, PROVISIONAL(P-026)
+                if da_len > 0x10000 { xx_xfer_event(c, s, 1, t, 5, 0)  return }
+            } else { if ty == 4 {
+                uint64 got = 0
+                if da_trb != 0 {
+                    if (da_ctl & 0x10000) == 0 { xx_refuse("an OUT data stage on EP0 (no request here sends data)")  return }
+                    got = ud_control(d, setup, xx_xbuf, da_len, xx_ep_mps[e])
+                    if got == UD_BABBLE {
+                        // Babble Detected (cc 3) on the Data stage; the endpoint halts (§4.10.2.4, §4.8.3)
+                        xx_xfer_event(c, s, 1, da_trb, 3, da_len)
+                        xx_ep_state[e] = 2
+                        xx_out_ep(c, s, 1)
+                        return
+                    }
+                    if got == UD_STALL { xx_ep0_stall(c, s, da_trb, da_len)  return }
+                    uint64 k = 0
+                    while k < got { xx_dma_wr(c, da_ptr + k, 1, load8(xx_xbuf + k), "DMA outside RAM (a data buffer)")  k = k + 1 }
+                    if got < da_len && (da_ctl & 0x24) != 0 { xx_xfer_event(c, s, 1, da_trb, 13, da_len - got) }
+                    else { if (da_ctl & 0x20) != 0 { xx_xfer_event(c, s, 1, da_trb, 1, 0) } }
+                } else {
+                    got = ud_control(d, setup, xx_xbuf, 0, xx_ep_mps[e])
+                    if got == UD_STALL { xx_ep0_stall(c, s, t, 0)  return }
+                    if got >= UD_STALL { xx_refuse("an answer from a device this model does not expect on EP0")  return }
+                }
+                if (ctl & 0x20) != 0 { xx_xfer_event(c, s, 1, t, 1, 0) }
+                da_trb = 0
+            } else { if ty == 7 {
+                xx_refuse("an Event Data TRB on EP0 (§4.11.5.2): not modelled")
+                return
+            } else {
+                xx_xfer_event(c, s, 1, t, 5, 0)                            // not a control TRB: TRB Error
+                return
+            } } } }
+        }
+    }
+}
+
+// --- registers ------------------------------------------------------------------------------
+fn xx_op(uint64 c) -> uint64 { return xx_cfg(c, XXC_CAP0) & 0xFF }
+fn xx_rt(uint64 c) -> uint64 { return xx_cfg(c, XXC_RTSOFF) & 0xFFFFFFE0 }
+fn xx_db(uint64 c) -> uint64 { return xx_cfg(c, XXC_DBOFF) & 0xFFFFFFFC }
+fn xx_nports(uint64 c) -> uint64 { return (xx_cfg(c, XXC_HCS1) >> 24) & 0xFF }
+
+// The controller BAR0 holding `a`, + 1; or 0 (decoded only while COMMAND.MEM).
+fn xx_hit(uint64 a) -> uint64 {
+    uint64 c = 0
+    while c < xx_n {
+        uint64 b = xx_bar(c)
+        if b != 0 && a >= b && a < b + xx_cfg(c, XXC_SPAN) {
+            if xx_cfg(c, XXC_CFG) == 0 && (xe_g815_command(xx_cfg(c, XXC_KEY)) & 2) != 0 { return c + 1 }
+            if xx_cfg(c, XXC_CFG) != 0 && (xx_command(c) & 2) != 0 { return c + 1 }
+        }
+        c = c + 1
+    }
+    return 0
+}
+
+// The power-on and post-HCRST state (§4.22.1, §5.4.1: HCRST resets the
+// operational and runtime registers to their defaults).
+fn xx_reset(uint64 c) {
+    xx_usbcmd[c] = 0
+    xx_usbsts[c] = 1                                       // HCH
+    xx_dnctrl[c] = 0
+    xx_crcr[c] = 0  xx_crr[c] = 0  xx_cr_dq[c] = 0  xx_cr_ccs[c] = 0
+    xx_dcbaap[c] = 0
+    xx_config[c] = 0
+    xx_iman[c] = 0  xx_imod[c] = 4000                      // IMOD's default, 1 ms (§5.5.2.2)
+    xx_erstsz[c] = 0  xx_erstba[c] = 0  xx_erdp[c] = 0
+    xx_hse_at[c] = 0
+    xx_er_ok[c] = 0  xx_er_full[c] = 0  xx_er_i[c] = 0  xx_er_pcs[c] = 1  xx_er_seg[c] = 0  xx_er_size[c] = 0
+    uint64 p = 1
+    while p <= xx_nports(c) {
+        xx_port_reset_state(c, p)
+        xx_pr_at[c * XX_PORTS + p - 1] = 0
+        p = p + 1
+    }
+    uint64 s = 0
+    while s < XX_SLOTS {
+        xx_sl_state[xx_si(c, s)] = 0
+        uint64 e = 0
+        while e < 32 { xx_ep_state[xx_ei(c, s, e)] = 0  e = e + 1 }
+        s = s + 1
+    }
+}
+// The device on port p (+ 1), or 0.
+fn xx_portdev(uint64 c, uint64 p) -> uint64 { return load64(xx_cfgp[c] + XXC_PORTDEV + (p - 1) * 8) }
+// A port's PORTSC as reset leaves it (§4.19.1): PP; nothing attached --
+// RxDetect (the Disconnected state); a USB2 device attached -- CCS, its speed
+// ID, Polling, and CSC (the connect is a change), as QEMU's xhci_port_update
+// (hcd-xhci.c:2631) also has it.
+fn xx_port_reset_state(uint64 c, uint64 p) {
+    uint64 d = xx_portdev(c, p)
+    if d == 0 { xx_portsc[c * XX_PORTS + p - 1] = 0x2A0  return }
+    xx_portsc[c * XX_PORTS + p - 1] = 0x20000 | (xx_port_psiv(c, p, d - 1) << 10) | (7 << 5) | 0x200 | 1
+}
+// The Port Speed ID a device shows on port p (§7.2.1): the ID its port's
+// Supported Protocol gives its bit rate -- the PSI dword whose PSIM * 1000^PSIE
+// is the device's speed -- or the default ID (§7.2.2.1.1) where the protocol
+// has no PSI table (PSIC 0, as QEMU's).
+fn xx_xecp_val(uint64 c, uint64 off) -> uint64 {
+    uint64 x = xx_cfg(c, XXC_XECP)
+    uint64 k = 0
+    while k < xx_cfg(c, XXC_NXECP) {
+        if load32(x + k * 8) == off { return load32(x + k * 8 + 4) & 0xFFFFFFFF }
+        k = k + 1
+    }
+    return 0xFFFFFFFFFFFFFFFF
+}
+fn xx_port_psiv(uint64 c, uint64 p, uint64 d) -> uint64 {
+    uint64 sp = ud_speed(d)
+    uint64 bps = 12000000
+    if sp == 2 { bps = 1500000 }
+    if sp == 3 { bps = 480000000 }
+    uint64 off = ((xx_cfg(c, XXC_HCC1) >> 16) & 0xFFFF) * 4
+    uint64 guard = 0
+    while off != 0 && guard < 64 {
+        uint64 h = xx_xecp_val(c, off)
+        if h == 0xFFFFFFFFFFFFFFFF { return sp }
+        if (h & 0xFF) == 2 {
+            uint64 d2 = xx_xecp_val(c, off + 8)
+            if p >= (d2 & 0xFF) && p < (d2 & 0xFF) + ((d2 >> 8) & 0xFF) {
+                uint64 psic = (d2 >> 28) & 15
+                uint64 i = 0
+                while i < psic {
+                    uint64 psi = xx_xecp_val(c, off + 16 + i * 4)
+                    uint64 r = (psi >> 16) & 0xFFFF
+                    uint64 e = (psi >> 4) & 3
+                    while e > 0 { r = r * 1000  e = e - 1 }
+                    if r == bps { return psi & 15 }
+                    i = i + 1
+                }
+                return sp
+            }
+        }
+        uint64 nx = (h >> 8) & 0xFF
+        if nx == 0 { off = 0 } else { off = off + nx * 4 }
+        guard = guard + 1
+    }
+    return sp
+}
+// A change bit set (§4.19.2): a Port Status Change Event if it was clear and
+// the controller runs (as QEMU's xhci_port_notify, :2615).
+fn xx_port_change(uint64 c, uint64 p, uint64 bits) {
+    uint64 i = c * XX_PORTS + p - 1
+    if (xx_portsc[i] & bits) == bits { return }
+    xx_portsc[i] = xx_portsc[i] | bits
+    xx_usbsts[c] = xx_usbsts[c] | 0x10                 // Port Change Detect (§5.4.2)
+    if (xx_usbcmd[c] & 1) == 0 { return }
+    xx_event(c, p << 24, 1 << 24, 34 << 10)
+}
+
+// THE SCRATCHPAD (§4.20, §6.1): with MaxScratchpadBufs > 0 the controller
+// needs, when it is set running, DCBAA[0] pointing at an array of that many
+// entries, each the address of a PAGESIZE page of its own. Checked at R/S
+// 0->1: DCBAA[0] non-zero, 64-byte aligned, in RAM and clear of the DCBAA;
+// every entry non-zero, page-aligned, in RAM, distinct, and clear of the DCBAA
+// and the array. §4.20 says the buffers must be provided, not what happens if
+// they are not: Host Controller Error is the model's answer, PROVISIONAL(P-033).
+// 1 when the scratchpad is sound (or none is asked for).
+fn xx_overlap(uint64 a, uint64 an, uint64 b, uint64 bn) -> uint64 { if a < b + bn && b < a + an { return 1 }  return 0 }
+fn xx_scratch_ok(uint64 c) -> uint64 {
+    uint64 h2 = xx_cfg(c, XXC_HCS2)
+    uint64 n = (((h2 >> 21) & 31) << 5) | ((h2 >> 27) & 31)
+    if n == 0 { return 1 }
+    uint64 dc = xx_dcbaap[c]
+    uint64 dcn = (xx_maxslots(c) + 1) * 8
+    if dc == 0 || xe_in_ram(dc, dcn) == 0 { xe_dlog("xhci: HCE: no DCBAA in RAM for the scratchpad", c, dc)  return 0 }
+    uint64 arr = load64(xe_mem + dc)
+    if arr == 0 || (arr & 63) != 0 || xe_in_ram(arr, n * 8) == 0 || xx_overlap(arr, n * 8, dc, dcn) != 0 {
+        xe_dlog("xhci: HCE: DCBAA[0] is not a scratchpad array (zero, misaligned, outside RAM or over the DCBAA)", c, arr)
+        return 0
+    }
+    uint64 i = 0
+    while i < n {
+        uint64 p = load64(xe_mem + arr + i * 8)
+        if p == 0 || (p & 0xFFF) != 0 || xe_in_ram(p, 4096) == 0 || xx_overlap(p, 4096, dc, dcn) != 0 || xx_overlap(p, 4096, arr, n * 8) != 0 {
+            xe_dlog("xhci: HCE: a scratchpad entry is zero, misaligned, outside RAM or over the DCBAA or the array", i, p)
+            return 0
+        }
+        uint64 j = 0
+        while j < i {
+            if load64(xe_mem + arr + j * 8) == p { xe_dlog("xhci: HCE: two scratchpad entries share a page", i, p)  return 0 }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// Width (§5.1): the capability dword at 0 may be read as 8, 16 or 32 bits;
+// CRCR, DCBAAP, ERSTBA and ERDP as 64 or as 32-bit halves; everything else 32.
+// Any other access is the model's refusal, PROVISIONAL(P-024): §5.1 asks
+// software for these widths and leaves the rest undefined.
+fn xx_width_ok(uint64 c, uint64 off, uint64 n, uint64 wr) -> uint64 {
+    if off < 4 && wr == 0 && off + n <= 4 { return 1 }
+    if n == 4 && (off & 3) == 0 { return 1 }
+    if n == 8 && (off & 7) == 0 {
+        uint64 o = off - xx_op(c)
+        if off >= xx_op(c) && (o == 0x18 || o == 0x30) { return 1 }
+        uint64 r = off - xx_rt(c)
+        if off >= xx_rt(c) && r >= 0x20 && (((r - 0x20) & 0x1F) == 0x10 || ((r - 0x20) & 0x1F) == 0x18) { return 1 }
+    }
+    return 0
+}
+
+static u8[160] xx_note
+static u8[24] xx_num
+// A note naming the register and width: "a N-byte access to REG (§5.1 ...)"
+fn xx_width_refuse(uint64 n, uint64 name) {
+    cstr_u64_dec(xx_num, 24, n)
+    cstr_copy(xx_note, "a ", 160)
+    cstr_append(xx_note, xx_num, 160)
+    cstr_append(xx_note, "-byte access to ", 160)
+    cstr_append(xx_note, name, 160)
+    cstr_append(xx_note, " (§5.1; the model's choice, P-024)", 160)
+    xx_refuse(xx_note)
+}
+fn xx_regname(uint64 c, uint64 off) -> uint64 {
+    if off < xx_op(c) { return "a capability register" }
+    uint64 o = off - xx_op(c)
+    if o == 0 { return "USBCMD" }
+    if o == 4 { return "USBSTS" }
+    if o >= 0x400 && off < xx_rt(c) { return "PORTSC/PORTPMSC/PORTLI" }
+    if off >= xx_db(c) { return "a doorbell" }
+    if off >= xx_rt(c) { return "a runtime register" }
+    return "an operational register"
+}
+
+fn xx_rd(uint64 c, uint64 off, uint64 n) -> uint64 {
+    if xx_width_ok(c, off, n, 0) == 0 { xx_width_refuse(n, xx_regname(c, off))  return 0 }
+    if n == 8 { return xx_rd(c, off, 4) | (xx_rd(c, off + 4, 4) << 32) }
+    if xx_unmeasured(c, off) != 0 { return 0 }
+    if off < 4 { return (xx_cfg(c, XXC_CAP0) >> (off * 8)) & ((1 << (n * 8)) - 1) }
+    uint64 lg = xx_cfg(c, XXC_LEG)
+    if lg != 0 && off == lg { return xx_legsup[c] }
+    if lg != 0 && off == lg + 4 { return xx_legctl[c] }
+    uint64 op = xx_op(c)
+    uint64 rt = xx_rt(c)
+    uint64 db = xx_db(c)
+    if off < op {
+        if off == 4 { return xx_cfg(c, XXC_HCS1) }
+        if off == 8 { return xx_cfg(c, XXC_HCS2) }
+        if off == 0xC { return xx_cfg(c, XXC_HCS3) }
+        if off == 0x10 { return xx_cfg(c, XXC_HCC1) }
+        if off == 0x14 { return xx_cfg(c, XXC_DBOFF) }
+        if off == 0x18 { return xx_cfg(c, XXC_RTSOFF) }
+        if off == 0x1C { return xx_cfg(c, XXC_HCC2) }
+    }
+    // the extended capabilities, wherever the record puts them
+    uint64 x = xx_cfg(c, XXC_XECP)
+    uint64 k = 0
+    while k < xx_cfg(c, XXC_NXECP) {
+        if load32(x + k * 8) == off { return load32(x + k * 8 + 4) & 0xFFFFFFFF }
+        k = k + 1
+    }
+    if xx_cfg(c, XXC_G815) != 0 {
+        // the laptop's capability space boot 5 never read: 0x20 up to
+        // CAPLENGTH, and the bodies of the extended capabilities, answer 0 --
+        // PROVISIONAL(P-040), until the dump app's XHCI8014.BIN; a read past
+        // the last capability's extent is a named stop
+        if off < op { return 0 }
+        if off >= 0x8000 {
+            if off < xx_cfg(c, XXC_XEND) { return 0 }
+            xx_refuse("a read past the laptop xHCI's last extended capability (nothing there is known)")
+            return 0
+        }
+    }
+    if off < op { return 0 }                               // QEMU: unimplemented capability reads are 0
+    if off < rt && off < db {
+        uint64 o = off - op
+        if o == 0x00 { return xx_usbcmd[c] }
+        if o == 0x04 { return xx_usbsts[c] }
+        if o == 0x08 { return 1 }                          // PAGESIZE: 4 KiB (§5.4.3)
+        if o == 0x14 { return xx_dnctrl[c] }
+        if o == 0x18 { return xx_crr[c] << 3 }             // §5.4.5: the pointer and RCS read 0; CRR
+        if o == 0x1C { return 0 }
+        if o == 0x30 { return xx_dcbaap[c] & 0xFFFFFFFF }
+        if o == 0x34 { return xx_dcbaap[c] >> 32 }
+        if o == 0x38 { return xx_config[c] }
+        if o >= 0x400 {
+            uint64 pi = (o - 0x400) / 0x10
+            uint64 pr = (o - 0x400) & 0xF
+            if pi < xx_nports(c) {
+                if pr == 0 { return xx_portsc[c * XX_PORTS + pi] }
+                return 0                                   // PORTPMSC, PORTLI, PORTHLPMC: not used here
+            }
+        }
+        return 0
+    }
+    if off >= rt && (off < db || db < rt) {
+        uint64 r = off - rt
+        if r == 0 { return (xe_now_ns() / 125000) & 0x3FFF }   // MFINDEX: 125 us microframes (§5.5.1)
+        if r < 0x20 { return 0 }
+        if r >= 0x40 {
+            xx_refuse("an interrupter other than 0 (one interrupter: the model's scope)")
+            return 0
+        }
+        uint64 q = r - 0x20
+        if q == 0x00 { return xx_iman[c] }
+        if q == 0x04 { return xx_imod[c] }
+        if q == 0x08 { return xx_erstsz[c] }
+        if q == 0x10 { return xx_erstba[c] & 0xFFFFFFFF }
+        if q == 0x14 { return xx_erstba[c] >> 32 }
+        if q == 0x18 { return xx_erdp[c] & 0xFFFFFFFF }
+        if q == 0x1C { return xx_erdp[c] >> 32 }
+        return 0
+    }
+    return 0                                               // a doorbell reads 0 (§5.6)
+}
+
+fn xx_wr(uint64 c, uint64 off, uint64 n, uint64 v) {
+    if xx_width_ok(c, off, n, 1) == 0 || off < 4 { xx_width_refuse(n, xx_regname(c, off))  return }
+    if n == 8 { xx_wr(c, off, 4, v & 0xFFFFFFFF)  xx_wr(c, off + 4, 4, v >> 32)  return }
+    v = v & 0xFFFFFFFF
+    if xx_unmeasured(c, off) != 0 { return }
+    uint64 lg = xx_cfg(c, XXC_LEG)
+    if lg != 0 && off == lg {
+        // USBLEGSUP (§7.1.1): BIOS Owned (16) and OS Owned (24) are RW; the id
+        // and next pointer are read-only
+        uint64 was = xx_legsup[c]
+        xx_legsup[c] = (xx_legsup[c] & 0xFEFEFFFF) | (v & 0x01010000)
+        // the OS clears BIOS Owned only after it has asked (OS Owned set
+        // before this write: Linux's and D1's timeout path); a write that
+        // clears it unasked leaves it set -- the handoff is not skipped
+        if (was & 0x10000) != 0 && (was & 0x1000000) == 0 { xx_legsup[c] = xx_legsup[c] | 0x10000 }
+        // THE FIRMWARE'S SIDE (§7.1.1): OS Owned newly set while the BIOS
+        // owns it. Before ExitBootServices the firmware answers, after a
+        // delay -- PROVISIONAL(P-030): 10 ms, the laptop's is unmeasured;
+        // --xhci-variant=late 900 ms; never: not at all. After it, nobody
+        // answers: with --xhci-ebs=running no SMI is armed (USBLEGCTLSTS 0,
+        // D1 §5.1(b)), so the request is never seen.
+        if (was & 0x1000000) == 0 && (v & 0x1000000) != 0 && (xx_legsup[c] & 0x10000) != 0 && xe_ebs_done == 0 && xx_variant != 2 {
+            uint64 ms = 10
+            if xx_variant == 1 { ms = 900 }
+            xx_rel_at[c] = xe_steps + xe_steps_at(ms * 1000000, 1000000000)
+        }
+        return
+    }
+    if lg != 0 && off == lg + 4 {
+        // USBLEGCTLSTS (§7.1.2): the SMI enables (0, 4, 13-15) RW, the SMI
+        // status bits 29-31 RW1C. An enable set would arm the firmware's SMI
+        // handler, which is not modelled: refused.
+        if (v & 0xE011) != 0 { xx_refuse("a USBLEGCTLSTS SMI enable set: the firmware's SMI handler is not modelled (§7.1.2)")  return }
+        xx_legctl[c] = (xx_legctl[c] & (0xFFFFFFFF ^ (v & 0xE0000000))) & (0xFFFFFFFF ^ 0xE011)
+        return
+    }
+    uint64 op = xx_op(c)
+    uint64 rt = xx_rt(c)
+    uint64 db = xx_db(c)
+    if off < op { xe_dlog("xhci: a write to a capability register, ignored (read-only, §5.3)", off, v)  return }
+    // THE HANDOFF IS NOT SKIPPED: while BIOS Owned is set, whatever OS Owned
+    // says, the controller is the firmware's (§7.1.1), and a write to its
+    // operational, runtime or doorbell registers is stopped -- the model's
+    // choice, PROVISIONAL(P-031); a driver that timed out and cleared BIOS
+    // Owned itself (Linux's, D1's E475) owns it.
+    // THE TWO FIRMWARE-OWNED CONTROLLERS (g815's 00:0d.0 and 17:00.0) are
+    // never driven: D1 A7's only write to them is X2a's PCI COMMAND, so any
+    // MMIO write is a stop.
+    if xx_cfg(c, XXC_THIN) != 0 {
+        xx_refuse("an MMIO write to a firmware-owned xHCI (X2a writes only PCI COMMAND; D1 A7)")
+        return
+    }
+    if lg != 0 && (xx_legsup[c] & 0x10000) != 0 && off < 0x8000 {
+        xx_refuse("an operational write while the BIOS owns the controller (§7.1.1; the model's choice, P-031)")
+        return
+    }
+    if off >= db && off < db + 256 * 4 {
+        uint64 slot = (off - db) / 4
+        if (xx_usbcmd[c] & 1) == 0 { xe_dlog("xhci: a doorbell while halted, ignored (§4.7)", slot, v)  return }
+        if xx_bme(c) == 0 && xx_bmecut_mode != 2 { xx_refuse("a doorbell while bus mastering is off: the controller cannot fetch its ring")  return }
+        if slot == 0 {
+            if v != 0 { xx_refuse("a command doorbell with a target other than 0 (§5.6)")  return }
+            xx_cmd_ring(c)
+            return
+        }
+        xx_slot_doorbell(c, slot, v)
+        return
+    }
+    if off >= rt && off < db {
+        uint64 r = off - rt
+        if r < 0x20 { xe_dlog("xhci: a write to MFINDEX, ignored (read-only)", r, v)  return }
+        if r >= 0x40 { xx_refuse("an interrupter other than 0 (one interrupter: the model's scope)")  return }
+        uint64 q = r - 0x20
+        if q == 0x00 {                                     // IMAN: IP is RW1C, IE RW (§5.5.2.1)
+            if (v & 1) != 0 { xx_iman[c] = xx_iman[c] & 0xFFFFFFFE }
+            xx_iman[c] = (xx_iman[c] & 0xFFFFFFFD) | (v & 2)
+            if (v & 2) != 0 { xe_dlog("xhci: IMAN.IE set: this model raises no interrupts (polled); kept", c, v) }
+            return
+        }
+        if q == 0x04 { xx_imod[c] = v  return }
+        if q == 0x08 { xx_erstsz[c] = v & 0xFFFF  return }
+        // ERSTBA (§5.5.2.3.2): taken at the high half's write, as QEMU (xhci_er_reset
+        // at ERSTBA high). Written while running: undefined in §5.5.2.3.2 ("shall not
+        // be modified if HCHalted = 0"); the model's refusal, PROVISIONAL(P-023).
+        if q == 0x10 || q == 0x14 {
+            if (xx_usbsts[c] & 1) == 0 { xx_refuse("ERSTBA written while running (§5.5.2.3.2; the model's choice, P-023)")  return }
+            if q == 0x10 { xx_erstba[c] = (xx_erstba[c] & 0xFFFFFFFF00000000) | (v & 0xFFFFFFC0) }
+            else { xx_erstba[c] = (xx_erstba[c] & 0xFFFFFFFF) | (v << 32)  xx_erst_take(c) }
+            return
+        }
+        if q == 0x18 {                                     // ERDP low: EHB is RW1C (§5.5.2.3.3)
+            xx_er_full[c] = 0                              // the driver has moved its dequeue: posting resumes (§4.9.4)
+            uint64 ehb = xx_erdp[c] & 8
+            if (v & 8) != 0 { ehb = 0 }
+            xx_erdp[c] = (xx_erdp[c] & 0xFFFFFFFF00000000) | (v & 0xFFFFFFF7) | ehb
+            return
+        }
+        if q == 0x1C { xx_erdp[c] = (xx_erdp[c] & 0xFFFFFFFF) | (v << 32)  return }
+        xe_dlog("xhci: a write to a reserved interrupter register, ignored", q, v)
+        return
+    }
+    uint64 o = off - op
+    if o == 0x00 {
+        // USBCMD (§5.4.1). HCRST while running is undefined there ("software
+        // shall not set HCRST while HCHalted is 0"): the model's refusal,
+        // PROVISIONAL(P-022).
+        if (v & 2) != 0 {
+            if (xx_usbsts[c] & 1) == 0 { xx_refuse("HCRST while running (§5.4.1: undefined; the model's choice, P-022)")  return }
+            xx_reset(c)
+            return
+        }
+        uint64 was = xx_usbcmd[c] & 1
+        if (xx_usbsts[c] & 0x1000) != 0 { xe_dlog("xhci: a USBCMD write after Host Controller Error, ignored until HCRST", c, v)  return }
+        if (v & 1) != 0 && was == 0 && xx_scratch_ok(c) == 0 {
+            // Host Controller Error (§5.4.2): the controller halts and does
+            // nothing more until HCRST
+            xx_usbsts[c] = xx_usbsts[c] | 0x1001
+            xx_usbcmd[c] = v & 0x3F0C
+            return
+        }
+        xx_usbcmd[c] = v & 0x3F0D
+        if (v & 1) != 0 && was == 0 {
+            xx_usbsts[c] = xx_usbsts[c] & 0xFFFFFFFE       // running: HCH clear
+            xx_crr[c] = 0
+        }
+        if (v & 1) == 0 && was != 0 {
+            xx_usbsts[c] = xx_usbsts[c] | 1                // halted (§5.4.2); the command ring stops
+            xx_crr[c] = 0
+            xx_hse_at[c] = 0
+        }
+        return
+    }
+    if o == 0x04 { xx_usbsts[c] = xx_usbsts[c] & (0xFFFFFFFF ^ (v & 0x41C))  return }  // HSE EINT PCD SRE: RW1C
+    if o == 0x14 { xx_dnctrl[c] = v & 0xFFFF  return }
+    if o == 0x18 || o == 0x1C {
+        // CRCR (§5.4.5): with CRR = 1 the pointer is ignored; Command Stop and
+        // Abort (§4.6.1.1-2) are not modelled.
+        if xx_crr[c] != 0 {
+            if o == 0x18 && (v & 6) != 0 { xx_refuse("Command Stop/Abort (§4.6.1.1-2) is not modelled")  return }
+            return
+        }
+        if o == 0x18 { xx_crcr[c] = (xx_crcr[c] & 0xFFFFFFFF00000000) | v }
+        else { xx_crcr[c] = (xx_crcr[c] & 0xFFFFFFFF) | (v << 32) }
+        xx_cr_dq[c] = xx_crcr[c] & 0xFFFFFFFFFFFFFFC0
+        xx_cr_ccs[c] = xx_crcr[c] & 1
+        return
+    }
+    if o == 0x30 { xx_dcbaap[c] = (xx_dcbaap[c] & 0xFFFFFFFF00000000) | (v & 0xFFFFFFC0)  return }
+    if o == 0x34 { xx_dcbaap[c] = (xx_dcbaap[c] & 0xFFFFFFFF) | (v << 32)  return }
+    if o == 0x38 { xx_config[c] = v & 0x3FF  return }
+    if o >= 0x400 {
+        uint64 pi = (o - 0x400) / 0x10
+        if pi >= xx_nports(c) { xe_dlog("xhci: a write past the last port, ignored", o, v)  return }
+        if ((o - 0x400) & 0xF) != 0 { xe_dlog("xhci: a PORTPMSC/PORTLI/PORTHLPMC write, ignored (not modelled)", o, v)  return }
+        xx_portsc_wr(c, pi + 1, v)
+        return
+    }
+    xe_dlog("xhci: a write to a reserved operational register, ignored", o, v)
+}
+
+// PORTSC (§5.4.8). PR starts a reset (§4.19.1.1.6 / USB 2.0 §7.1.7.5: the
+// root port drives it 50 ms): PED clears, PR reads 1; when it ends, PR clears,
+// PED sets, the link is U0, and PRC is a change. The change bits are RW1C; PP
+// and the wake enables are RW; a Port Link State write (LWS) is not modelled.
+fn xx_portsc_wr(uint64 c, uint64 p, uint64 v) {
+    uint64 i = c * XX_PORTS + p - 1
+    if (v & 0x80000000) != 0 { xx_refuse("a Warm Port Reset (USB3 ports: outside the model's scope)")  return }
+    xx_portsc[i] = xx_portsc[i] & (0xFFFFFFFF ^ (v & 0x00FE0000))           // the change bits: RW1C, with PR too
+    if (v & 0x10) != 0 {
+        if xx_portdev(c, p) == 0 { xe_dlog("xhci: a port reset with nothing attached, ignored", p, v)  return }
+        xx_portsc[i] = (xx_portsc[i] & 0xFFFFFFFD) | 0x10
+        xx_pr_at[i] = xe_steps + xe_steps_at(50000000, 1000000000)
+        if xx_pr_at[i] == 0 { xx_pr_at[i] = 1 }
+        return
+    }
+    if (v & 0x10000) != 0 { xx_refuse("a Port Link State write (LWS): link power management is not modelled")  return }
+    if (v & 2) != 0 { xx_refuse("PED written 1: disabling a port is not modelled")  return }
+    xx_portsc[i] = xx_portsc[i] & (0xFFFFFFFF ^ (v & 0x00FE0000))
+    xx_portsc[i] = (xx_portsc[i] & (0xFFFFFFFF ^ 0x0E000200)) | (v & 0x0E000200)
+}
+// A port reset's end, when its time has come.
+fn xx_port_tick(uint64 c) {
+    uint64 p = 1
+    while p <= xx_nports(c) {
+        uint64 i = c * XX_PORTS + p - 1
+        if xx_pr_at[i] != 0 && xe_steps >= xx_pr_at[i] {
+            xx_pr_at[i] = 0
+            ud_reset(xx_portdev(c, p) - 1)
+            xx_portsc[i] = (xx_portsc[i] & (0xFFFFFFFF ^ 0x1F0)) | 2           // PR clear, PLS U0, PED
+            xx_port_change(c, p, 0x200000)                                    // PRC
+        }
+        p = p + 1
+    }
+}
+
+// --- instantiation, polling -------------------------------------------------------------------
+fn xx_new(uint64 cfg) -> uint64 {
+    uint64 c = xx_n
+    xx_cfgp[c] = cfg
+    xx_bar_fixed[c] = xx_cfg(c, XXC_BAR0)
+    xx_reset(c)
+    xx_legsup[c] = xx_cfg(c, XXC_LEGSUP0)
+    xx_legctl[c] = xx_cfg(c, XXC_LEGCTL0)
+    if xx_cfg(c, XXC_PRE) != 0 {
+        xx_usbcmd[c] = xx_cfg(c, XXC_USBCMD0)
+        xx_usbsts[c] = xx_cfg(c, XXC_USBSTS0)
+        xx_config[c] = xx_cfg(c, XXC_CONFIG0)
+        uint64 p = 1
+        while p <= xx_nports(c) { xx_portsc[c * XX_PORTS + p - 1] = load64(cfg + XXC_PORTSC0 + (p - 1) * 8)  p = p + 1 }
+    }
+    xx_n = xx_n + 1
+    return c
+}
+// ExitBootServices: what --xhci-ebs= says the firmware leaves.
+fn xx_ebs() {
+    uint64 c = 0
+    while c < xx_n {
+        if xx_cfg(c, XXC_G815) != 0 && xx_ebs_mode == 1 {
+            xx_usbcmd[c] = 0
+            xx_usbsts[c] = 1
+            xx_legsup[c] = xx_legsup[c] & (0xFFFFFFFF ^ 0x01010000)
+        }
+        if xx_cfg(c, XXC_G815) != 0 { xx_rel_at[c] = 0 }               // the firmware is gone
+        if xx_cfg(c, XXC_G815) != 0 && xx_ebs_mode == 2 { xx_fw_running(c) }
+        c = c + 1
+    }
+}
+// After ExitBootServices with no --xhci-ebs=, the laptop's controllers answer
+// their capability registers and nothing else: what the firmware left there is
+// unmeasured (D1 §5.1), and answering as either state would be a default by
+// the back door. 1 when the access was refused.
+fn xx_unmeasured(uint64 c, uint64 off) -> uint64 {
+    if xx_cfg(c, XXC_G815) == 0 || xe_ebs_done == 0 || xx_ebs_mode != 0 { return 0 }
+    if off < xx_op(c) { return 0 }
+    uint64 lg = xx_cfg(c, XXC_LEG)
+    if off >= 0x8000 && (lg == 0 || off < lg || off >= lg + 8) && off < 0x10000 { return 0 }
+    xx_refuse("the xHCI's state after ExitBootServices is unmeasured: choose --xhci-ebs=halted or --xhci-ebs=running (D1 §5.1)")
+    return 1
+}
+fn xx_poll() {
+    uint64 c = 0
+    while c < xx_n {
+        if xx_rel_at[c] != 0 && xe_steps >= xx_rel_at[c] {
+            xx_rel_at[c] = 0
+            xx_legsup[c] = xx_legsup[c] & (0xFFFFFFFF ^ 0x10000)
+            xe_dlog("xhci: the BIOS released ownership", c, xx_legsup[c])
+        }
+        if xx_hse_at[c] != 0 && xe_steps >= xx_hse_at[c] {
+            xx_hse_at[c] = 0
+            xx_usbsts[c] = xx_usbsts[c] | 5                // HSE, HCH
+            xx_usbcmd[c] = xx_usbcmd[c] & 0xFFFFFFFE       // R/S cleared by the controller
+        }
+        xx_port_tick(c)  xx_intr_tick(c)  c = c + 1
+    }
+}
+// THE 'running' FIRMWARE (--xhci-ebs=running; D1 §5.1(b)): at
+// ExitBootServices the controller still runs the firmware's own rings, in
+// boot-services memory -- PROVISIONAL(P-032): their placement, the 0x800-page
+// boot-services run at 0x4c66a000 (itself P-009) -- with the keyboard at
+// slot 1, Configured, and one interrupt-IN TRB armed. A key delivered before
+// the driver halts the controller is DMAed into that page and its event posted
+// on the firmware's event ring.
+fn xx_m32(uint64 a, uint64 v) { store32(xe_mem + a, v & 0xFFFFFFFF) }
+fn xx_m64(uint64 a, uint64 v) { store64(xe_mem + a, v) }
+fn xx_fw_running(uint64 c) {
+    uint64 p = 1
+    uint64 kp = 0
+    while p <= xx_nports(c) { if kp == 0 && xx_portdev(c, p) != 0 { kp = p }  p = p + 1 }
+    if kp == 0 { return }
+    uint64 b = 0x4C66A000
+    memset(xe_mem + b, 0, 0x8000)
+    xx_dcbaap[c] = b
+    xx_m64(b + 8, b + 0x4000)                                          // DCBAA[1]
+    xx_cr_dq[c] = b + 0x1000  xx_cr_ccs[c] = 1  xx_crcr[c] = (b + 0x1000) | 1
+    xx_m64(b + 0x3000, b + 0x2000)  xx_m32(b + 0x3008, 16)             // the ERST: one 16-TRB segment
+    xx_erstsz[c] = 1  xx_erstba[c] = b + 0x3000  xx_erdp[c] = b + 0x2000
+    xx_er_seg[c] = b + 0x2000  xx_er_size[c] = 16  xx_er_i[c] = 0  xx_er_pcs[c] = 1  xx_er_ok[c] = 1  xx_er_full[c] = 0
+    xx_config[c] = 0x40
+    uint64 si = xx_si(c, 1)
+    xx_sl_state[si] = 4  xx_sl_port[si] = kp  xx_sl_dev[si] = xx_portdev(c, kp)  xx_sl_out[si] = b + 0x4000
+    uint64 e0 = xx_ei(c, 1, 1)
+    xx_ep_state[e0] = 1  xx_ep_type[e0] = 4  xx_ep_deq[e0] = b + 0x7000  xx_ep_ccs[e0] = 1  xx_ep_mps[e0] = 64
+    uint64 e = xx_ei(c, 1, 3)
+    xx_ep_state[e] = 1  xx_ep_type[e] = 7  xx_ep_deq[e] = b + 0x5000  xx_ep_ccs[e] = 1  xx_ep_mps[e] = 64
+    xx_m64(b + 0x5000, b + 0x6000)  xx_m32(b + 0x5008, 8)  xx_m32(b + 0x500C, (1 << 10) | 0x20 | 1)
+    xx_fw_ring[c] = b + 0x5000
+    uint64 d = xx_portdev(c, kp) - 1
+    ud_addr[d] = 1  ud_config[d] = 1  ud_protocol[d] = 0
+}
+
+// --- QEMU's qemu-xhci (hcd-xhci.c, hcd-xhci-pci.c at v10.2.1) ------------------------------
+// With `-device qemu-xhci -device usb-kbd,bus=x.0,usb_version=1`: 4 USB2 and 4
+// USB3 ports (p2/p3 defaults), 64 slots, 16 interrupters; the keyboard on the
+// first USB2 port, 5 (USB3 ports come first: the protocol at 0x30 names
+// ports 1-4, the one at 0x20 ports 5-8).
+static u8[1024] xx_qemu_rec
+static u64[16] xx_qemu_xecp
+static u8[256] xx_qemu_hdr
+static u8[256] xx_qemu_hdrw
+static uint64 XX_QEMU_BAR = 0xFEB00000         // the multiboot machine's choice (QEMU's SeaBIOS: 0xfebf0000)
+fn xx_cfg_qemu() -> uint64 {
+    uint64 r = xx_qemu_rec
+    memset(r, 0, XXC_SIZE)
+    store64(r + XXC_CAP0, 0x01000040)              // :2746 HCIVERSION 1.0, LEN_CAP 0x40
+    store64(r + XXC_HCS1, (8 << 24) | (16 << 8) | 64)  // :2748 ports, numintrs, numslots
+    store64(r + XXC_HCS2, 0x0000000F)              // :2752 IST 15, no scratchpad
+    store64(r + XXC_HCS3, 0)                       // :2755
+    store64(r + XXC_HCC1, 0x00087001)              // :2761 xECP 0x20, MaxPSASize 7, AC64
+    store64(r + XXC_HCC2, 0)                       // 0x1c: unimplemented, reads 0 (:2793)
+    store64(r + XXC_DBOFF, 0x2000)                 // :2765 OFF_DOORBELL
+    store64(r + XXC_RTSOFF, 0x1000)                // :2768 OFF_RUNTIME
+    store64(r + XXC_SPAN, 0x4000)                  // :3416 XHCI_LEN_REGS: BAR0 is 16 KiB (measured under SeaBIOS)
+    uint64 x = xx_qemu_xecp
+    store32(x + 0, 0x20)  store32(x + 4, 0x02000402)       // :2772 USB 2.0, next 4 dwords
+    store32(x + 8, 0x24)  store32(x + 12, 0x20425355)      // "USB "
+    store32(x + 16, 0x28)  store32(x + 20, (4 << 8) | 5)   // :2778 ports 5-8
+    store32(x + 24, 0x2C)  store32(x + 28, 0)
+    store32(x + 32, 0x30)  store32(x + 36, 0x03000002)     // :2784 USB 3.0, last
+    store32(x + 40, 0x34)  store32(x + 44, 0x20425355)
+    store32(x + 48, 0x38)  store32(x + 52, (4 << 8) | 1)  // :2790 ports 1-4
+    store32(x + 56, 0x3C)  store32(x + 60, 0)
+    store64(r + XXC_XECP, x)
+    store64(r + XXC_NXECP, 8)
+    // The PCI header: 1b36:000d (hcd-xhci-pci.c's qemu-xhci), class 0c/03/30,
+    // subsystem 1af4:1100, BAR0 64-bit memory; COMMAND memory decode on, as
+    // SeaBIOS leaves a function it assigned (bus mastering is the driver's).
+    uint64 h = xx_qemu_hdr
+    uint64 w = xx_qemu_hdrw
+    memset(h, 0, 256)
+    memset(w, 0, 256)
+    store16(h + 0x00, 0x1B36)  store16(h + 0x02, 0x000D)
+    store16(h + 0x04, 0x0002)  store16(w + 0x04, 0x0507)  // I/O, MEM, BME, SERR, INTx disable writable
+    store8(h + 0x08, 0x01)                         // hcd-xhci-pci.c:264 revision 0x01
+    store8(h + 0x09, 0x30)  store8(h + 0x0A, 0x03)  store8(h + 0x0B, 0x0C)
+    store32(h + 0x10, XX_QEMU_BAR | 4)  store32(w + 0x10, 0xFFFFC000)   // 64-bit, 16 KiB
+    store32(h + 0x14, 0)  store32(w + 0x14, 0xFFFFFFFF)
+    store16(h + 0x2C, 0x1AF4)  store16(h + 0x2E, 0x1100)
+    store8(h + 0x3C, 11)  store8(w + 0x3C, 0xFF)  store8(h + 0x3D, 1)
+    store64(r + XXC_CFG, h)
+    store64(r + XXC_CFGW, w)
+    store64(r + XXC_DEVFN, 0x0030)                 // 00:06.0
+    store64(r + XXC_PORTDEV + 4 * 8, ud_new(UD_QEMU_KBD) + 1)   // usb-kbd on port 5
+    return r
+}

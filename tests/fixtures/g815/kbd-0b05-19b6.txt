@@ -1,0 +1,11 @@
+# The laptop's built-in keyboard, 0b05:19b6 on port 4 of the PCH xHCI (8086:7f6e, 80:14.0),
+# read 2026-11-13T14:39:05+02:00 over `ssh laptop` (Windows 11) through Windows' USB hub driver, as an
+# ordinary user, with IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX (0x220448) and
+# IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION (0x220410) only: the standard GET_DESCRIPTOR reads a
+# host makes at enumeration; no reset, no Set Configuration, nothing installed, nothing written there.
+# The device has no serial-number string (iSerialNumber 0); its string descriptors did not come back
+# and are not needed. The HID report descriptors (419 and 327 bytes) are not reachable this way: the
+# dump app's list (tools/g815-dump/) has them.
+CONNINFO 57 040000001201000200000040050bb6191803010200010101000100020000000100000007058103400001000000000705820340000200000000
+DESC device 1201000200000040050bb619180301020001
+DESC config 09023b00020100e03209040000010301010009211001000122a3010705810340000109040100010300000009211001000122470107058203400002

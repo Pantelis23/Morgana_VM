@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_g815cpu_witness.kr -- the CPU as --machine=g815 hands it to a UEFI
+// application: the control registers at entry, the MSRs ApexRift's +diag
+// report reads (IA32_APIC_BASE, PAT, the MTRRs, XAPIC_DISABLE_STATUS,
+// ARCH_CAPABILITIES) and every CPUID leaf, one line each. Compared with
+// tests/fixtures/g815/cpu-expect.txt, whose values are the laptop's where its
+// boot reports print them (cited there) and the profile's choices elsewhere
+// (docs/g815-provisional.md).
+//
+// It ends with interrupts off and the core halted: the laptop has no power-off
+// this witness should know about, and a halt with nothing to wake it is
+// morgana-x86's orderly end.
+
+import "../guest/x86/cpuid.kr"
+import "../guest/x86/mtrr.kr"
+
+fn main() -> uint64 {
+    wrs("---\n")
+    lineh("cr0", read_cr0())
+    lineh("cr4", read_cr4())
+    lineh("efer", rdmsr(0xC0000080))
+    lineh("apic_base", rdmsr(0x1B))
+    lineh("pat", rdmsr(0x277))
+    lineh("xapic_disable_status", rdmsr(0xBD))
+    lineh("arch_capabilities", rdmsr(0x10A))
+    mtrr_dump()
+    cpuid_dump()
+    wrs("done\n")
+    asm { "cli" }
+    loop { asm { "hlt" } }
+    return 0
+}

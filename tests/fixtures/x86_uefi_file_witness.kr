@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_file_witness.kr — the protocols a UEFI application reaches its own
+// ESP through, and Stall: HandleProtocol(LoadedImage) on the image handle,
+// HandleProtocol(SimpleFileSystem) on the device it came from, OpenVolume,
+// and the File protocol (Open, Read, Write, Flush, Close, Delete, GetPosition,
+// SetPosition) on files of that ESP. Compared with QEMU+OVMF from `---`.
+//
+// THE ESP holds EFI/BOOT/BOOTX64.EFI and t.bin: 1000 bytes, byte i = i & 0xFF
+// (the row makes it). The witness creates `\new.txt`, writes, flushes, closes,
+// reopens and reads it, and deletes it; the row checks afterwards that the
+// file is gone and t.bin untouched.
+//
+// Open has FIVE arguments (Attributes on the stack above the shadow space):
+// a firmware reading the fifth from the wrong slot sees garbage attributes,
+// which a CREATE with a nonzero, non-directory value would still accept --
+// so `open_attr_arg5` creates with Attributes 0 and checks it worked, and the
+// mode (the fourth, in r9) is the one that matters for every other Open.
+
+import "../guest/x86/uefi.kr"
+
+static u64[1] IFACE
+static u64[1] ROOT
+static u64[1] FH
+static u64[1] FH2
+static u64[1] SZ
+static u64[1] POS
+static u8[4096] BUF
+static u16[64] NAME
+static u8[16] GUID
+
+fn guid(uint64 lo, uint64 hi) -> uint64 { store64(GUID, lo)  store64(GUID + 8, hi)  return GUID }
+fn wide(uint64 s) -> uint64 {
+    uint64 i = 0
+    while load8(s + i) != 0 { store16(NAME + i * 2, load8(s + i))  i = i + 1 }
+    store16(NAME + i * 2, 0)
+    return NAME
+}
+fn tsc() -> uint64 {
+    uint64 t = 0
+    asm("0x0F 0x31 0x48 0xC1 0xE2 0x20 0x48 0x09 0xD0") out(rax -> t)   // rdtsc; shl rdx,32; or rax,rdx
+    return t
+}
+fn fopen(uint64 dir, uint64 out, uint64 name, uint64 mode) -> uint64 {
+    return uefi_call5(load64(dir + 8), dir, out, wide(name), mode, 0)
+}
+fn fclose(uint64 f) -> uint64 { return uefi_call4(load64(f + 16), f, 0, 0, 0) }
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 bs = st_bs(st)
+    uint64 hp = load64(bs + 152)
+    wrs("---\n")
+    // LoadedImage on the image handle; its DeviceHandle; SimpleFileSystem there.
+    uint64 s = uefi_call4(hp, image, guid(0x11D295625B1B31A1, 0x3B7269C9A0003F8E), IFACE, 0)
+    lineh("li_status", s)
+    uint64 li = IFACE[0]
+    uint64 dev = load64(li + 24)
+    line("device_nonzero", dev != 0)
+    line("li_image_base_nonzero", load64(li + 64) != 0)
+    line("li_st_is_ours", load64(li + 16) == st)
+    s = uefi_call4(hp, dev, guid(0x11D26459964E5B22, 0x3B7269C9A000398E), IFACE, 0)
+    lineh("sfs_status", s)
+    uint64 sfs = IFACE[0]
+    // a protocol the handle does not carry
+    s = uefi_call4(hp, image, guid(0x11D26459964E5B22, 0x3B7269C9A000398E), IFACE, 0)
+    lineh("sfs_on_image_status", s)
+    s = uefi_call4(load64(sfs + 8), sfs, ROOT, 0, 0)
+    lineh("vol_status", s)
+    uint64 root = ROOT[0]
+
+    // t.bin: its size by seeking to the end, then all of it read and summed.
+    s = fopen(root, FH, "\\t.bin", 1)
+    lineh("open_status", s)
+    uint64 f = FH[0]
+    uefi_call4(load64(f + 56), f, 0xFFFFFFFFFFFFFFFF, 0, 0)
+    uefi_call4(load64(f + 48), f, POS, 0, 0)
+    line("size_by_seek_end", POS[0])
+    uefi_call4(load64(f + 56), f, 0, 0, 0)
+    SZ[0] = 4096
+    s = uefi_call4(load64(f + 32), f, SZ, BUF, 0)
+    lineh("read_status", s)
+    line("read_len", SZ[0])
+    uint64 sum = 0
+    uint64 ok = 1
+    uint64 i = 0
+    while i < SZ[0] { sum = sum + load8(BUF + i)  if load8(BUF + i) != (i & 0xFF) { ok = 0 }  i = i + 1 }
+    line("read_sum", sum)
+    line("read_bytes_ok", ok)
+    // a read at the end: nothing, and success
+    SZ[0] = 16
+    s = uefi_call4(load64(f + 32), f, SZ, BUF, 0)
+    lineh("read_at_end_status", s)
+    line("read_at_end_len", SZ[0])
+    // a write to a file opened for reading
+    SZ[0] = 1
+    s = uefi_call4(load64(f + 40), f, SZ, BUF, 0)
+    lineh("write_readonly_status", s)
+    lineh("flush_readonly_status", uefi_call4(load64(f + 80), f, 0, 0, 0))
+    lineh("close_status", fclose(f))
+    // Delete on a handle opened for reading: refused with a warning, the
+    // handle closed, the file still there
+    fopen(root, FH, "\\t.bin", 1)
+    lineh("delete_readonly_status", uefi_call4(load64(FH[0] + 24), FH[0], 0, 0, 0))
+    s = fopen(root, FH, "\\t.bin", 1)
+    lineh("tbin_still_there", s)
+    if s == 0 { fclose(FH[0]) }
+
+    s = fopen(root, FH, "\\missing.bin", 1)
+    lineh("open_missing_status", s)
+    s = fopen(root, FH, "\\..\\t.bin", 1)
+    lineh("file_escape_status", s)
+    // `..` that stays inside the ESP, and `.`: resolved, as OVMF's FAT does
+    s = fopen(root, FH, "\\EFI\\..\\t.bin", 1)
+    lineh("dotdot_inside_status", s)
+    if s == 0 { fclose(FH[0]) }
+    s = fopen(root, FH, "\\.\\t.bin", 1)
+    lineh("dot_status", s)
+    if s == 0 { fclose(FH[0]) }
+    // relative to a directory that is not the root
+    s = fopen(root, FH, "\\EFI", 1)
+    lineh("open_dir_status", s)
+    if s == 0 {
+        uint64 d = FH[0]
+        s = fopen(d, FH2, "BOOT\\BOOTX64.EFI", 1)
+        lineh("open_relative_status", s)
+        if s == 0 { fclose(FH2[0]) }
+        s = fopen(d, FH2, "..\\..\\t.bin", 1)
+        lineh("escape_from_dir_status", s)
+        if s == 0 { fclose(FH2[0]) }
+        fclose(d)
+    }
+
+    // create, write, flush, close; reopen, read back
+    s = fopen(root, FH, "\\new.txt", 0x8000000000000003)
+    lineh("open_attr_arg5", s)
+    f = FH[0]
+    i = 0
+    while i < 300 { store8(BUF + i, (i * 7) & 0xFF)  i = i + 1 }
+    SZ[0] = 300
+    s = uefi_call4(load64(f + 40), f, SZ, BUF, 0)
+    lineh("write_status", s)
+    line("write_len", SZ[0])
+    uefi_call4(load64(f + 48), f, POS, 0, 0)
+    line("pos_after_write", POS[0])
+    lineh("flush_status", uefi_call4(load64(f + 80), f, 0, 0, 0))
+    fclose(f)
+    s = fopen(root, FH2, "\\new.txt", 3)
+    f = FH2[0]
+    i = 0
+    while i < 300 { store8(BUF + i, 0)  i = i + 1 }
+    SZ[0] = 4096
+    uefi_call4(load64(f + 32), f, SZ, BUF, 0)
+    ok = SZ[0] == 300
+    i = 0
+    while i < 300 { if load8(BUF + i) != ((i * 7) & 0xFF) { ok = 0 }  i = i + 1 }
+    line("create_write_flush_close_reopen_read", ok)
+    lineh("delete_status", uefi_call4(load64(f + 24), f, 0, 0, 0))
+    s = fopen(root, FH, "\\new.txt", 1)
+    lineh("open_deleted_status", s)
+    lineh("root_close_status", fclose(root))
+
+    // GOP: no display on this machine
+    s = uefi_call4(load64(bs + 320), guid(0x4A3823DC9042A9DE, 0x6A5180D0DE7AFB96), 0, IFACE, 0)
+    lineh("gop_status", s)
+    // SimpleFileSystem by GUID alone: the ESP's, installed by the firmware
+    s = uefi_call4(load64(bs + 320), guid(0x11D26459964E5B22, 0x3B7269C9A000398E), 0, IFACE, 0)
+    lineh("locate_sfs_status", s)
+    // Stall
+    uint64 t0 = tsc()
+    s = uefi_call4(load64(bs + 248), 10000, 0, 0, 0)
+    uint64 t1 = tsc()
+    lineh("stall_status", s)
+    // 10 ms at 1 GHz or more is 10,000,000 ticks or more; the bound is half
+    // that, and nothing above it is printed (OVMF's TSC rate is the host's).
+    line("stall_advances_tsc", t1 - t0 >= 5000000)
+    wrs("done\n")
+    power_off(0x604)
+    loop { asm { "hlt" } }
+    return 0
+}

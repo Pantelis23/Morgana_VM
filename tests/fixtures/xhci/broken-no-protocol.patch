@@ -1,0 +1,13 @@
+--- a/core.kr
++++ b/core.kr
+@@ -782,8 +782,8 @@
+     uint64 cc = xr_command(xr_in, 0, (xr_slot << 24) | (12 << 10))
+     if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+     // the boot protocol, and reports only on change (HID 1.11 §7.2.6, §7.2.4)
+-    m = xr_control(0x21, 0x0B, 0, xr_kif, 0)
+-    if m >= 0x10000 { return m - 0x10000 }
++    // BROKEN (broken-no-protocol.patch): no SET_PROTOCOL(boot) -- the keyboard
++    // stays in the report protocol a reset leaves it in (HID §7.2.6)
+     m = xr_control(0x21, 0x0A, 0, xr_kif, 0)
+     if m >= 0x10000 { return m - 0x10000 }
+     i = 0

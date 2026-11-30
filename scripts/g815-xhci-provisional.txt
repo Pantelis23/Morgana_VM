@@ -1,0 +1,33 @@
+# What MAY differ between the laptop's 80:14.0 as boot 5 shows it
+# (tests/fixtures/g815/xhci-regs-expect.txt) and the model's: the values nobody
+# has read, each PROVISIONAL in docs/g815-provisional.md. Given to
+# scripts/report-diff.py after --may: today they equal the expectation (both
+# are the ledger's values), and when the dump app's bytes replace the model's
+# they may differ until the expectation is updated with them. test.sh counts
+# them and says so: point 1 is "provisional: N values unread" until this list
+# is empty.
+line	^reg pre\.psi\.2\.0 	the PSI dwords were never read (D1 §5.1); P-028: the default speed IDs laid out as PSIs, until the dump app reads 80:14.0
+line	^reg pre\.psi\.2\.1 	the PSI dwords were never read (D1 §5.1); P-028: the default speed IDs laid out as PSIs, until the dump app reads 80:14.0
+line	^reg pre\.psi\.2\.2 	the PSI dwords were never read (D1 §5.1); P-028: the default speed IDs laid out as PSIs, until the dump app reads 80:14.0
+line	^reg pre\.psi\.3\.0 	the PSI dwords were never read (D1 §5.1); P-028: the default speed IDs laid out as PSIs, until the dump app reads 80:14.0
+line	^reg pre\.psi\.3\.1 	the PSI dwords were never read (D1 §5.1); P-028: the default speed IDs laid out as PSIs, until the dump app reads 80:14.0
+line	^reg pre\.psi\.3\.2 	the PSI dwords were never read (D1 §5.1); P-028: the default speed IDs laid out as PSIs, until the dump app reads 80:14.0
+line	^reg pre\.psi\.3\.3 	the PSI dwords were never read (D1 §5.1); P-028: the default speed IDs laid out as PSIs, until the dump app reads 80:14.0
+line	^reg pre\.proto\.ports\.2 	P-029: boot 5 prints PSIC, count and first port; the dword's hub and LPM flags were never read
+line	^reg pre\.proto\.ports\.3 	P-029: boot 5 prints PSIC, count and first port; the dword's hub and LPM flags were never read
+line	^reg pre\.xecp\.c0@8070 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.c6@84f4 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.c7@8500 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.c2@8600 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.0a@8700 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.c3@8740 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.d1@8800 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.ce@8900 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.c8@8cfc 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.c9@8e10 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.ca@8e58 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.cc@90a0 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.cd@91b0 	P-016: a vendor capability; boot 5 prints its id and offset, so dword 0 beyond id and next pointer is unread
+line	^reg pre\.xecp\.cf@91f0 	P-016: one of the three capabilities past the report's "... 3 more"; id, offset and dword 0 invented
+line	^reg pre\.xecp\.d0@9230 	P-016: one of the three capabilities past the report's "... 3 more"; id, offset and dword 0 invented
+line	^reg pre\.xecp\.d2@9270 	P-016: one of the three capabilities past the report's "... 3 more"; id, offset and dword 0 invented

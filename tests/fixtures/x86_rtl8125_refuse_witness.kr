@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_rtl8125_refuse_witness.kr — what the RTL8125 model refuses, one per run.
+//
+// The model stops, named, on every access it does not model rather than
+// guessing (src/morgana-x86.kr, "the RTL8125"). The guest reads one letter from
+// the serial port, prints `ok`, and makes that access; the run must stop as an
+// RTL8125 refusal naming it. A letter it does not know prints `unknown` and the
+// run powers off, so the rows are about the access and not the witness.
+//
+//   a  a CSI register (0x68)             f  MSI enabled (config 0x52 bit 0)
+//   b  the ERI window (0x74)             g  MSI-X enabled (config 0xB3 bit 7)
+//   c  a register the model lacks (0x100) h  PMCSR to D3hot
+//   d  the I/O BAR (inb 0xC100)          i  TxPoll_8125 written 8 bits wide
+//   e  the MSI-X table (BAR4)            j  IntrStatus read 16 bits wide
+//   k  an 8-byte register read           l  a doorbell before the TX ring is programmed
+//   m  ChipCmd reached by a 32-bit write at 0x34 (INT_CFG0 and ChipCmd at once)
+//   n  a memory BAR moved into RAM
+// AND ONE THAT IS NOT A STOP: o rings the doorbell with the firmware's RE|TE,
+// bus mastering on and only the TX ring programmed. The gateway's reply
+// arrives with no RX ring a driver wrote, and must be dropped, not DMA'd
+// through the firmware's unknown base (--devlog names it); the run goes on.
+
+import "../../ci/.krc/kernrift/std/x86.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+fn rd() -> uint64 {
+    while (inb(0x3FD) & 1) == 0 { }
+    return inb(0x3F8)
+}
+static uint64 BDF = 0
+fn cfg_addr(uint64 off) -> uint64 { return 0x80000000 | (BDF << 8) | (off & 0xFC) }
+fn cfg32(uint64 off) -> uint64 { outl(0xCF8, cfg_addr(off))  return inl(0xCFC) & 0xFFFFFFFF }
+fn cfgw8(uint64 off, uint64 v) { outl(0xCF8, cfg_addr(off))  outb(0xCFC + (off & 3), v) }
+fn cfgw16(uint64 off, uint64 v) { outl(0xCF8, cfg_addr(off))  outw(0xCFC + (off & 2), v) }
+fn cfgw32(uint64 off, uint64 v) { outl(0xCF8, cfg_addr(off))  outl(0xCFC, v) }
+
+static u8[512] RING
+static u8[128] FR
+fn tx_only(uint64 r) {
+    uint64 t = (RING + 255) & 0xFFFFFFFFFFFFFF00
+    uint64 f = (FR + 15) & 0xFFFFFFFFFFFFFFF0
+    uint64 i = 0
+    while i < 60 { store8(f + i, 0)  i = i + 1 }
+    i = 0
+    while i < 6 { store8(f + i, 0xFF)  store8(f + 6 + i, load8(r + 0x19E0 + i))  i = i + 1 }
+    store8(f + 12, 8)  store8(f + 13, 6)  store8(f + 15, 1)  store8(f + 16, 8)
+    store8(f + 18, 6)  store8(f + 19, 4)  store8(f + 21, 1)
+    store32(f + 28, 0x0F02000A)
+    store32(f + 38, 0x0202000A)
+    store64(t + 8, f)
+    store32(t + 4, 0)
+    store32(t, 0xF0000000 | 60)
+    store32(r + 0x20, t)
+    store32(r + 0x24, 0)
+    store16(r + 0x90, 1)
+}
+fn main() -> uint64 {
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+    uint64 dev = 0
+    while dev < 32 {
+        BDF = dev << 3
+        if cfg32(0) == 0x812510EC { dev = 99 } else { dev = dev + 1 }
+    }
+    uint64 r = (cfg32(0x18) & 0xFFFFFFF0) | (cfg32(0x1C) << 32)
+    uint64 m = (cfg32(0x20) & 0xFFFFFFF0) | (cfg32(0x24) << 32)
+    uint64 c = rd()
+    while c < 97 || c > 122 { c = rd() }
+    wrs("ok\n")
+    uint64 v = 0
+    if c == 97 { v = load32(r + 0x68) }
+    else { if c == 98 { v = load32(r + 0x74) }
+    else { if c == 99 { v = load32(r + 0x100) }
+    else { if c == 100 { v = inb(0xC100) }
+    else { if c == 101 { v = load32(m) }
+    else { if c == 102 { cfgw8(0x52, 0x81) }
+    else { if c == 103 { cfgw8(0xB3, 0x80) }
+    else { if c == 104 { cfgw16(0x44, 0x0B) }
+    else { if c == 105 { store8(r + 0x90, 1) }
+    else { if c == 106 { v = load16(r + 0x3C) }
+    else { if c == 107 { v = load64(r + 0x20) }
+    else { if c == 108 { store16(r + 0x90, 1) }
+    else { if c == 109 { store32(r + 0x34, 0x10000000) }
+    else { if c == 110 { cfgw32(0x18, 0x00100004) }
+    else { if c == 111 { tx_only(r) }
+    else { wrs("unknown\n") } } } } } } } } } } } } } } }
+    wrs("no fault\n")
+    outw(0x604, 0x2000)
+    asm { "hlt" }
+    return v
+}

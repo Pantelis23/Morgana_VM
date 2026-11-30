@@ -1,0 +1,67 @@
+# `--machine=g815`: what is invented
+
+`morgana-x86 --machine=g815` is the user's ASUS ROG Strix G18 G815LW as its
+boot reports (`tests/fixtures/g815/boot5-REPORT.TXT`; boots 2–4 were
+recorded on ApexRift's side) and its own firmware tables
+(fetched into a directory of your own, not this repository -- they are ASUS's firmware -- read over `ssh laptop` by
+`scripts/g815-fetch.sh`; BIOS in `tests/fixtures/g815/bios.txt`) show it.
+
+Everything else the profile has to answer is **invented**. Each invented
+value is tagged `PROVISIONAL(P-NNN)` in the source, and has one row here.
+test.sh fails when a tag has no row or a row has no tag. When the laptop dump
+(`tools/g815-dump/`) or `ssh laptop` supplies the real
+bytes, the value is replaced, its tag removed and its row struck in the same
+commit, and the report diff shows what changed.
+
+Two sources are deliberately NOT used:
+
+- An older DSDT capture on ApexRift's side
+  (567,312 bytes). Boots 4 and 5 report 567,571, and the live firmware returns
+  567,571 bytes with a valid checksum.
+- Windows' PCI bus numbers below 0x80, other than bus 0. Windows renumbers the
+  buses behind the USB4 switch: 8086:5782 is at 06:00.0 under Windows but at
+  17:00.0 in the firmware's numbering, which the boot reports use.
+
+| id | where | value | why invented | replaced by |
+|---|---|---|---|---|
+| P-001 | `scripts/g815-tables.sh` (the RSDP it places; `XE_G815_RSDP` is set from it) | the RSDP: placed after the tables, OEM ID copied from the FADT, RSDT address 0 | Windows does not return the RSDP | the dump app's RSDP (EFI configuration table) |
+| P-002 | `scripts/g815-tables.sh` (the XSDT) | the XSDT: its address, the FADT's header fields, entry order FACP APIC HPET DMAR MCFG SSDT×29 | Windows does not return the XSDT | the dump app's XSDT |
+| P-003 | `scripts/g815-tables.sh` | the FACP, APIC, HPET, DMAR, MCFG and the real SSDT packed from 0x6166e000 (their bytes are measured, their addresses are not) | only the DSDT's and FACS's addresses are in a table Windows returns | the dump app's XSDT entries |
+| P-004 | `scripts/g815-tables.sh` | 28 of the 29 SSDTs: 36-byte headers, OEM "MORGNA", tables "PROV0000"–"PROV0027" | Windows returns one table per signature | the dump app's SSDTs |
+| P-005 | `scripts/g815-tables.sh` FACS | the FACS's 64 bytes (signature and length, the rest 0) at its measured address 0x6181c000 | Windows does not return the FACS; the kernel does not read it | the dump app's FACS |
+| P-006 | `src/morgana-g815.kr` `xe_g815_cfg`, `XE_G815_RTDATA` | the configuration table holds only ACPI 2.0 and ACPI 1.0 (both at the RSDP); the runtime-data run the model allocates from starts at 0x63f00000, below the System Table's measured page | neither the configuration table nor the runtime regions are reported | the dump app's configuration table and memory map |
+| P-007 | `src/morgana-g815.kr` `XE_G815_STACK_LO`, `XE_G815_ENTRY_RSP` | the entry stack's base, and the entry rsp: set so the report's `stack 0x4ad966a0` comes out | only the +diag kernel's rsp at report time is measured | the dump app's entry rsp |
+| P-008 | `src/morgana-g815.kr` `XE_G815_FW_DATA`, `XE_G815_IDT`, `XE_G815_PML4` | the model's own boot-services objects, IDT and page tables, inside the measured stack run (type 4 at 0x47a57000) | where the laptop's firmware keeps its own is not reported | the dump app's IDTR and CR3 |
+| P-009 | `src/morgana-g815.kr` `xe_g815_map_fixed` | every memory-map entry but the five the report prints: sizes and types chosen so the report's 79 entries and 64635 MiB come out | boot 5 prints only the conventional runs of 16 MiB or more, the image and the stack run | the dump app's memory map |
+| P-010 | `src/morgana-g815.kr` `xe_g815_cpuid` | every CPUID bit the reports do not print. Leaf 1's ECX/EDX are qemu64's (what morgana-x86 executes) with the hypervisor bit clear and x2APIC/TSC-deadline set. RDRAND, RDSEED, AVX, XSAVE and the rest of the real Core Ultra's features are NOT advertised: morgana-x86 does not execute them. The laptop's kernel therefore takes paths (RDRAND entropy among them) this profile does not. Leaves 2-4, 8-0x14 and 0x17-0x23 read 0; leaf 0xB says 24 cores without SMT; the brand string is the part's marketing name | the reports print only family/model/stepping, the max leaves, the six feature bits and leaves 0x15/0x16 | the dump app's CPUID leaves |
+| P-011 | `src/morgana-g815.kr` `xe_g815_mtrr_rd` | MTRRCAP 0xd0a (ten variable pairs, fixed ranges, WC, SMRR); the fixed ranges as OVMF leaves them (WB below 0xa0000, UC above); variable pairs 1, 2 and 4-9 invalid | the report prints DEF_TYPE, pair 0 (the 2 GiB hole) and pair 3 (512 GiB-1 TiB) only, the pairs that matched an address it asked about | the dump app's MTRRs |
+| P-012 | `src/morgana-g815.kr` `XE_G815_ARCH_CAP` | IA32_ARCH_CAPABILITIES = bit 21 alone (XAPIC_DISABLE_STATUS: "xapic lock 1" needs it); every mitigation bit clear | only bit 21 is implied by the report | the dump app's MSRs |
+| P-013 | `src/morgana-g815.kr` `XE_G815_POOL_TOP` | AllocatePool's pages come top-down from 0x4b598000, in a loader-data run of 0x800 pages above the stack run | the laptop's firmware placed the boot-5 kernel's pools somewhere the report does not show (not in the measured conventional run below the image, which is still 0x4462 pages at report time) | the dump app's memory map |
+| P-014 | `scripts/g815-pci.sh` (`src/morgana-g815-pci.kr`) | bus numbers below 0x80 other than 0 and 0x17: Windows' 01-04 kept (the GPU at 01, the USB4 switch at 02-03, its host router at 04), and the bridges' bus ranges to match | Windows renumbers the buses behind the USB4 switch (its 06:00.0 is the firmware's 17:00.0); the report names no function there but 17:00.0 | the dump app's configuration spaces |
+| P-015 | `scripts/g815-pci.sh`, `src/morgana-g815.kr` ECAM | every header field the report does not print: COMMAND 0x0006 (a bridge 0x0007), BARs unassigned, a PCI power-management capability at 0x40 in D0 on every function, interrupt line and pin 0; past 256 bytes, ECAM reads 0 | the report prints COMMAND, power state and BARs only for the functions it names; Windows gives ids, subsystem, revision and class | the dump app's configuration spaces |
+| P-016 | `scripts/g815-pci.sh` | the three (two on 17:00.0) xHCI extended capabilities past the sixteen the report lists: ids 0xcf, 0xd0, 0xd2, 0x40 apart after the last; and every capability's dword 0 beyond its id and next pointer | the scout keeps sixteen and prints "... 3 more" | the dump app (BARs are not read; the xHCI model of queue item 4) |
+| P-017 | `src/morgana-g815.kr` | the RTL8125's I/O BAR (0x3000) and MSI-X BAR (0xb8010000); the Wi-Fi's register span (16 KiB) | the report prints the RTL's BAR2 and the Wi-Fi's BAR0 base only | the dump app's configuration spaces |
+| P-018 | `src/morgana-g815.kr` `XE_G815_VTD_CAP` | VT-d CAP 0x00d2008c40660462 (PLMR and PHMR set, as measured; the rest an Arrow Lake-like value) and VER 0x10 | the report prints PLMR/PHMR, TES, PRS, IRES and CFIS only | not dumpable without reading behind a BAR (refused): stays provisional |
+| P-019 | `src/morgana-g815.kr` `xe_g815_ebs` | at ExitBootServices, translation off on the graphics VT-d unit too, and bus mastering off on the RTL8125 (not the Wi-Fi) | boot 4's hold photo shows the non-graphics unit's TES 0 and "1 of 2" network functions mastering, not which | a laptop boot whose hold names the function |
+| P-020 | `src/morgana-g815.kr` the display | one GOP mode (MaxMode 1), pixel format BGRx, FrameBufferSize 4096 x 1600 x 4 bytes | the report prints the mode's size, pitch and base only | the dump app (GOP's Mode and QueryMode) |
+| P-021 | `src/morgana-g815.kr` `XE_G815_TXN` | one bus transaction (an uncached store, or a write-combined 64-byte line) costs 307 TSC cycles, 100 ns | DECLARED, not measured (the user's time model): the claim is the 64:1 ratio per byte store; the figure is "of the order" of an uncached posted PCIe write | the next laptop session's `[desk] first frame`, as a check of the order of magnitude only |
+| P-022 | `src/morgana-xhci.kr` USBCMD | HCRST written while the controller runs (HCH 0) is a named stop | §5.4.1 says software shall not; what a controller does is undefined | a strictness choice: stays, unless a measured controller shows otherwise |
+| P-023 | `src/morgana-xhci.kr` ERSTBA | ERSTBA written while running is a named stop | §5.5.2.3.2 forbids it; the outcome is undefined | a strictness choice |
+| P-024 | `src/morgana-xhci.kr` `xx_width_ok` | an access other than §5.1's widths (8/16/32 at the capability dword at 0; 32 elsewhere; 64 or 32-bit halves for the four 64-bit registers) is a named stop | §5.1 asks software for those widths and leaves others undefined | a strictness choice |
+| P-025 | `src/morgana-xhci.kr` `xx_slot_doorbell` | a doorbell for a disabled slot or endpoint is a named stop (QEMU ignores it) | §4.7 leaves it undefined | a strictness choice |
+| P-026 | `src/morgana-xhci.kr` transfers | a Data or Normal TRB whose Transfer Length exceeds 64 KiB is a TRB Error | §4.11.2.2 and §6.4.1.1 cap the length at 64 KiB; the field holds 17 bits and the outcome is not named | a strictness choice |
+| P-027 | `src/morgana-xhci.kr` `xx_event` | after an Event Ring Full Error, the events the controller would have posted are lost (logged under --devlog) until ERDP moves | §4.9.4 stops the event generators there; the model does not stall its rings, it drops their events | a laptop measurement of a full ring is not planned: stays |
+| P-028 | `src/morgana-g815.kr` `xx_cfg_g815` | the three xHCIs' PSI dwords: §7.2.2.1.1's default speed IDs laid out as PSIs (USB2: FS 12 Mb/s, LS 1.5 Mb/s, HS 480 Mb/s; USB3: 5, 10, 10 (x2) and 20 Gb/s) | boot 5 prints PSIC (3 and 4) and never reads the PSI dwords (D1 §5.1) | the dump app's 80:14.0 capability space (XHCI8014.BIN) |
+| P-029 | `src/morgana-g815.kr` `xx_cfg_g815` | each Supported Protocol's dword 2 beyond PSIC, port count and first port (the hub and LPM flags): zero | the report prints the parsed fields only | the dump app's 80:14.0 capability space |
+| P-030 | `src/morgana-xhci.kr` USBLEGSUP | before ExitBootServices the firmware clears BIOS Owned 10 ms after OS Owned is set (900 ms with --xhci-variant=late; never with never) | the laptop's firmware's handoff latency is unmeasured | a laptop session's handoff timing (D1 prints it) |
+| P-031 | `src/morgana-xhci.kr` `xx_wr` | an operational, runtime or doorbell write while BIOS Owned is set (whatever OS Owned says) is a named stop | §7.1.1 makes the controller the firmware's until BIOS Owned clears; what it does with an OS write is undefined | a strictness choice |
+| P-032 | `src/morgana-xhci.kr` `xx_fw_running` | --xhci-ebs=running's firmware rings, DCBAA and armed interrupt TRB in the boot-services run at 0x4c66a000 (itself P-009; not P-013's pool run), the keyboard at slot 1 | D1 §5.1(b)'s state is unmeasured; where an AMI firmware keeps its rings is unknown | the `+diag` stick's post-EBS snapshot (D1 X2a) |
+| P-033 | `src/morgana-xhci.kr` `xx_scratch_ok` | a missing, short, shared, misplaced or out-of-RAM scratchpad at R/S is Host Controller Error, and the controller stays halted until HCRST | §4.20 requires the buffers; it does not say what a controller does without them | a strictness choice |
+| P-034 | `src/morgana-usb.kr` `UD_G815_KBD_REP0/1` | the keyboard's two HID report descriptors: HID 1.11 App. E.6's boot keyboard padded with a vendor collection to 419 bytes; a vendor-page collection of 327 | their lengths are measured; their bytes are not reachable from Windows user mode | the dump app (HIDRD0.BIN, HIDRD1.BIN) |
+| P-035 | `src/morgana-usb.kr` --xhci-variant=mps8 | the keyboard's descriptor with bMaxPacketSize0 8 (the rest measured) | an adversarial variant, not the laptop | stays: a variant |
+| P-036 | `src/morgana-usb.kr` --xhci-variant=lowspeed | a low-speed keyboard: MPS0 8, interrupt endpoints of 8 bytes every 10 ms | an adversarial variant, not the laptop | stays: a variant |
+| P-037 | `src/morgana-g815.kr` --xhci-variant=psi | 80:14.0's USB2 PSI dwords with speed IDs 5 (FS), 6 (LS), 7 (HS) | an adversarial variant, not the laptop | stays: a variant |
+| P-038 | `src/morgana-xhci.kr` `xx_command_written` | a running xHCI attempts DMA within 1 ms (a frame) of its bus mastering being cut | when a controller with no transfers pending next touches memory is unmeasured | the `+diag` stick's X2a snapshot (D1 X2a) |
+| P-039 | `src/morgana-xhci.kr` --xhci-bmecut=hse | that refused DMA is a Host System Error: USBSTS.HSE, R/S cleared by the controller, halted | §5.4.2 says what HSE does, not that a bus-master cut raises it; D1 §5.2 calls the laptop's behaviour unmeasured (quiet is the other answer) | the `+diag` stick's X2a snapshot |
+| P-040 | `src/morgana-xhci.kr` `xx_rd` (g815) | the laptop xHCIs' capability space boot 5 never read -- 0x20 up to CAPLENGTH, and the extended capabilities' bodies -- reads 0; past the last capability's extent, a named stop | the report prints the capability registers and each capability's id and offset only | the dump app's XHCI8014.BIN (80:14.0) |
+| P-041 | `src/morgana-x86.kr` `XE_RTL_MAC` | the RTL8125's MAC: 02:00:00:00:00:01, a locally administered placeholder, in its IDR0-5 and its backup copy; boot 5's report (`tests/fixtures/g815/boot5-REPORT.TXT`, its `nic regs` line) is held to the same | the laptop's own MAC is a device identifier, kept out of this public tree | nothing: it stays a placeholder |

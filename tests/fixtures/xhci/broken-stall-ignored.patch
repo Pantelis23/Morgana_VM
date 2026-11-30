@@ -1,0 +1,13 @@
+--- a/core.kr
++++ b/core.kr
+@@ -576,8 +576,8 @@
+         xr_xfer_line(xr_ep0)
+         uint64 cc = xr_ev_cc()
+         if cc == 6 && xr_retrying == 0 {
+-            uint64 r = xr_ep0_recover()
+-            if r != 0 { return 0x10000 + r }
++            // BROKEN (broken-stall-ignored.patch): retried without Reset
++            // Endpoint or Set TR Dequeue -- the endpoint is still Halted
+             xr_retrying = 1
+             uint64 again = xr_control(rt, req, val, idx, len)
+             xr_retrying = 0

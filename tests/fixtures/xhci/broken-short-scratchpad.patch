@@ -1,0 +1,12 @@
+--- a/core.kr
++++ b/core.kr
+@@ -380,7 +380,8 @@
+         uint64 pg = (xr_r32(xr_op + 8) & 0xFFFF) << 12
+         uint64 arr = sh_alloc(nsp * 8, 64, 0)
+         uint64 i = 0
+-        while i < nsp { store64(arr + i * 8, sh_alloc(pg, pg, 0))  i = i + 1 }
++        // BROKEN (broken-short-scratchpad.patch): one buffer short, the last entry 0
++        while i < nsp - 1 { store64(arr + i * 8, sh_alloc(pg, pg, 0))  i = i + 1 }
+         store64(xr_dcbaa, arr)
+     }
+     xr_w64(xr_op + 0x30, xr_dcbaa)

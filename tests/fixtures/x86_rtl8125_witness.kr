@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_rtl8125_witness.kr — the RTL8125 model, driven the way D0's driver will
+// drive it, as numbers.
+//
+// WHAT IT IS FOR. The laptop's NIC is a Realtek RTL8125 (10ec:8125, XID 0x688,
+// the RTL8125D family), QEMU has no model of it, and ApexRift's driver for it
+// (D0 Tasks 12-15) had only a fake chip inside a harness to run against.
+// `morgana-x86 --rtl8125` is a machine with one. There is no QEMU to compare
+// with, so this witness's transcript is compared with
+// x86_rtl8125_witness.expected, WRITTEN BY HAND FROM THE SOURCES before the
+// model existed: the laptop's own measurements (its boot reports: `nic 10ec:8125 ... cmd 0007
+// pm D0 bar2 ... 64-bit`, `nic regs xid 688 chipcmd 0c mcu 12 phystatus e3 mac
+// 02:00:00:00:00:01 misc.rxdv 0`), Linux's r8169 (the register and bit
+// meanings), the D0 spec's D2 (the order a driver uses them in), and the PCI
+// specs -- not from the model's output (the witness was run against a machine
+// with no RTL8125 first, and failed at line one, `found=0`). A line that the
+// model got wrong therefore differs from what the chip is documented or
+// measured to do, not from what the model happened to print.
+//
+// WHERE NO SOURCE SAYS, THE MODEL CHOSE, and these lines pin its choice rather
+// than a fact (review, 2026-11-10): BMCR 0x1040 and BMSR 0x796D (what an IEEE
+// 802.3 clause-22 1000BASE-T PHY reports after negotiating -- not read from
+// this PHY); CmdReset still set on the read right after it is written (the
+// model clears it 1000 instructions later); ChipCmd 0 after the reset; MAC
+// writes ignored while Cfg9346 is locked (r8169 unlocks around rtl_rar_set,
+// which is the only evidence); MAC OCP 0xe00e bit 13 up until 0xe098 is
+// written (r8169 waits for it to fall afterwards); and rx_raw_len=68, which is
+// the BUILT-IN GATEWAY's 64-byte ARP reply (the length QEMU's e1000 sees
+// slirp's at) plus the 4-byte FCS -- a real peer's 60-byte frame reads 64.
+//
+// WHAT IS THIS MODEL'S OWN CHOICE, NOT THE LAPTOP'S: the slot (00:05.0 on this
+// machine's one bus; the laptop's 82:00.0 is the G815 profile's), and the BAR
+// addresses. The witness finds both rather than assuming them, and prints only
+// the facts about them (which BAR, how wide, nonzero).
+//
+// Then it powers the machine off through the ACPI port.
+
+import "../../ci/.krc/kernrift/std/x86.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+static u8[32] WBUF
+fn wrd(uint64 v) {
+    uint64 i = 32
+    if v == 0 { i = i - 1  store8(WBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(WBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    while i < 32 { wr(load8(WBUF + i))  i = i + 1 }
+}
+fn hexd(uint64 d) { if d < 10 { wr(48 + d) } else { wr(87 + d) } }
+fn wrhex(uint64 v) {
+    uint64 sh = 60
+    uint64 started = 0
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 { started = 1 }
+        if sh == 0 { started = 1 }
+        if started != 0 { hexd(d) }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+fn wrhex2(uint64 v) { hexd((v >> 4) & 15)  hexd(v & 15) }
+fn line(uint64 name, uint64 v) { wrs(name)  wr(61)  wrd(v)  wr(10) }
+fn lineh(uint64 name, uint64 v) { wrs(name)  wr(61)  wrhex(v)  wr(10) }
+
+// --- PCI configuration, mechanism 1 -----------------------------------------
+static uint64 BDF = 0
+fn cfg_addr(uint64 off) -> uint64 { return 0x80000000 | (BDF << 8) | (off & 0xFC) }
+fn cfg32(uint64 off) -> uint64 { outl(0xCF8, cfg_addr(off))  return inl(0xCFC) & 0xFFFFFFFF }
+fn cfg16(uint64 off) -> uint64 { return (cfg32(off) >> ((off & 2) * 8)) & 0xFFFF }
+fn cfg8(uint64 off) -> uint64 { return (cfg32(off) >> ((off & 3) * 8)) & 0xFF }
+fn cfgw16(uint64 off, uint64 v) { outl(0xCF8, cfg_addr(off))  outw(0xCFC + (off & 2), v) }
+fn cfgw32(uint64 off, uint64 v) { outl(0xCF8, cfg_addr(off))  outl(0xCFC, v) }
+// The offset of capability `id`, or 0.
+fn cap(uint64 id) -> uint64 {
+    if ((cfg16(0x06) >> 4) & 1) == 0 { return 0 }
+    uint64 p = cfg8(0x34) & 0xFC
+    uint64 guard = 0
+    while p != 0 && guard < 48 {
+        if cfg8(p) == id { return p }
+        p = cfg8(p + 1) & 0xFC
+        guard = guard + 1
+    }
+    return 0
+}
+
+// --- the registers ------------------------------------------------------------
+static uint64 R = 0
+fn r8(uint64 o) -> uint64 { return load8(R + o) }
+fn r16(uint64 o) -> uint64 { return load16(R + o) }
+fn r32(uint64 o) -> uint64 { return load32(R + o) & 0xFFFFFFFF }
+fn w8(uint64 o, uint64 v) { store8(R + o, v) }
+fn w16(uint64 o, uint64 v) { store16(R + o, v) }
+fn w32(uint64 o, uint64 v) { store32(R + o, v) }
+// MAC OCP (r8169 r8168_mac_ocp_*: OCPDR 0xB0, flag bit 31, reg << 15).
+fn ocp_w(uint64 reg, uint64 v) { w32(0xB0, 0x80000000 | (reg << 15) | (v & 0xFFFF)) }
+fn ocp_r(uint64 reg) -> uint64 { w32(0xB0, reg << 15)  return r32(0xB0) & 0xFFFF }
+// PHY OCP (r8168_phy_ocp_*: GPHY_OCP 0xB8; a write waits for the flag to fall,
+// a read for it to rise).
+static uint64 phy_spins = 0
+fn phy_w(uint64 reg, uint64 v) {
+    w32(0xB8, 0x80000000 | (reg << 15) | (v & 0xFFFF))
+    uint64 k = 0
+    while (r32(0xB8) & 0x80000000) != 0 && k < 1000 { k = k + 1 }
+    phy_spins = k
+}
+fn phy_r(uint64 reg) -> uint64 {
+    w32(0xB8, reg << 15)
+    uint64 k = 0
+    while (r32(0xB8) & 0x80000000) == 0 && k < 1000 { k = k + 1 }
+    if k >= 1000 { return 0xDEAD }
+    return r32(0xB8) & 0xFFFF
+}
+// EPHY (EPHYAR 0x80: flag bit 31, reg << 16).
+fn ephy_w(uint64 reg, uint64 v) {
+    w32(0x80, 0x80000000 | (reg << 16) | (v & 0xFFFF))
+    uint64 k = 0
+    while (r32(0x80) & 0x80000000) != 0 && k < 1000 { k = k + 1 }
+}
+fn ephy_r(uint64 reg) -> uint64 {
+    w32(0x80, reg << 16)
+    uint64 k = 0
+    while (r32(0x80) & 0x80000000) == 0 && k < 1000 { k = k + 1 }
+    if k >= 1000 { return 0xDEAD }
+    return r32(0x80) & 0xFFFF
+}
+// A bounded wait for (reg8 & m) == want: 1 when it came.
+fn wait8(uint64 o, uint64 m, uint64 want) -> uint64 {
+    uint64 k = 0
+    while k < 100000 {
+        if (r8(o) & m) == want { return 1 }
+        k = k + 1
+    }
+    return 0
+}
+
+// --- rings: 4 TX and 4 RX descriptors, 16 bytes each, 256-aligned -------------
+static u8[1024] TXR_RAW
+static u8[1024] RXR_RAW
+static u8[16384] BUFS_RAW
+static uint64 TXR = 0
+static uint64 RXR = 0
+static uint64 BUFS = 0
+fn txbuf(uint64 i) -> uint64 { return BUFS + i * 2048 }
+fn rxbuf(uint64 i) -> uint64 { return BUFS + (4 + i) * 2048 }
+fn desc_set(uint64 d, uint64 opts1, uint64 addr) {
+    store32(d + 4, 0)
+    store64(d + 8, addr)
+    store32(d, opts1)                 // opts1 LAST: the ownership word
+}
+static uint64 OWN = 0x80000000
+static uint64 EOR = 0x40000000
+static uint64 FS = 0x20000000
+static uint64 LS = 0x10000000
+fn rx_arm(uint64 i) {
+    uint64 o = OWN | 2048
+    if i == 3 { o = o | EOR }
+    desc_set(RXR + i * 16, o, rxbuf(i))
+}
+
+// The frame: an ARP request "who has 10.0.2.2? tell 10.0.2.15", broadcast,
+// from the chip's own MAC, padded to 60 (D2.4).
+static u8[6] MAC
+fn put_be16(uint64 p, uint64 v) { store8(p, (v >> 8) & 255)  store8(p + 1, v & 255) }
+fn arp_request(uint64 b) {
+    uint64 i = 0
+    while i < 60 { store8(b + i, 0)  i = i + 1 }
+    i = 0
+    while i < 6 { store8(b + i, 0xFF)  store8(b + 6 + i, load8(MAC + i))  store8(b + 22 + i, load8(MAC + i))  i = i + 1 }
+    put_be16(b + 12, 0x0806)
+    put_be16(b + 14, 1)
+    put_be16(b + 16, 0x0800)
+    store8(b + 18, 6)
+    store8(b + 19, 4)
+    put_be16(b + 20, 1)
+    store32(b + 28, 0x0F02000A)       // 10.0.2.15
+    store32(b + 38, 0x0202000A)       // 10.0.2.2
+}
+static uint64 txslot = 0
+// Send one frame from slot txslot; 1 when the chip took it (DescOwn fell).
+fn send60() -> uint64 {
+    uint64 s = txslot
+    arp_request(txbuf(s))
+    uint64 o = OWN | FS | LS | 60
+    if s == 3 { o = o | EOR }
+    desc_set(TXR + s * 16, o, txbuf(s))
+    w16(0x90, 1)
+    txslot = (s + 1) % 4
+    uint64 k = 0
+    while (load32(TXR + s * 16) & OWN) != 0 && k < 100000 { k = k + 1 }
+    if (load32(TXR + s * 16) & OWN) != 0 { return 0 }
+    return 1
+}
+
+// The IEEE CRC-32 an Ethernet FCS carries (reflected, 0xEDB88320), over n bytes.
+fn crc32(uint64 p, uint64 n) -> uint64 {
+    uint64 c = 0xFFFFFFFF
+    uint64 i = 0
+    while i < n {
+        c = c ^ load8(p + i)
+        uint64 k = 0
+        while k < 8 {
+            if (c & 1) != 0 { c = (c >> 1) ^ 0xEDB88320 } else { c = c >> 1 }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+fn main() -> uint64 {
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+    TXR = (TXR_RAW + 255) & 0xFFFFFFFFFFFFFF00
+    RXR = (RXR_RAW + 255) & 0xFFFFFFFFFFFFFF00
+    BUFS = (BUFS_RAW + 15) & 0xFFFFFFFFFFFFFFF0
+
+    // --- find it on bus 0 -------------------------------------------------------
+    uint64 found = 0
+    uint64 dev = 0
+    while dev < 32 && found == 0 {
+        BDF = dev << 3
+        if cfg32(0) == 0x812510EC { found = 1 } else { dev = dev + 1 }
+    }
+    line("found", found)
+    if found == 0 { wrs("done\n")  outw(0x604, 0x2000)  return 0 }
+    lineh("subsystem", cfg32(0x2C))
+    lineh("rev", cfg8(0x08))
+    lineh("class", cfg32(0x08) >> 8)
+    lineh("command", cfg16(0x04))
+    uint64 pm = cap(1)
+    uint64 pe = cap(0x10)
+    line("pm_cap", pm != 0)
+    line("pcie_cap", pe != 0)
+    line("pm_state", cfg16(pm + 4) & 3)
+    // The first implemented memory BAR (r8169's rule): BAR0 is I/O on this
+    // chip, and an unimplemented BAR reads 0.
+    line("bar0_is_io", cfg32(0x10) & 1)
+    uint64 b = 0x10
+    uint64 bi = 0
+    while b < 0x28 && ((cfg32(b) & 1) != 0 || cfg32(b) == 0) { b = b + 4  bi = bi + 1 }
+    line("first_mem_bar", bi)
+    line("mem_bar_64bit", ((cfg32(b) >> 1) & 3) == 2)
+    R = (cfg32(b) & 0xFFFFFFF0) | (cfg32(b + 4) << 32)
+    line("mem_bar_nonzero", R != 0)
+
+    // --- D2.1 step 3: memory decode, INTx off, bus mastering OFF --------------
+    cfgw16(0x04, (cfg16(0x04) & 0xFFFB) | 0x0002 | 0x0400)
+    lineh("command_after", cfg16(0x04))
+    cfgw16(pe + 0x10, cfg16(pe + 0x10) & 0xFFFC)
+    line("aspm_off", cfg16(pe + 0x10) & 3)
+
+    // --- D2.2a: identify, and what firmware left ------------------------------
+    lineh("xid", (r32(0x40) >> 20) & 0xFCF)
+    uint64 i = 0
+    wrs("mac_bkp=")
+    while i < 6 {
+        store8(MAC + i, r8(0x19E0 + i))
+        wrhex2(load8(MAC + i))
+        if i < 5 { wr(58) }
+        i = i + 1
+    }
+    wr(10)
+    lineh("chipcmd", r8(0x37))
+    lineh("mcu", r8(0xD3))
+    lineh("phystatus", r8(0x6C))
+    line("misc_rxdv", (r32(0xF0) >> 19) & 1)
+
+    // --- memory decode off: a master abort reads all-ones, a write is lost ---
+    cfgw16(0x04, cfg16(0x04) & 0xFFFD)
+    line("mem_off_reads_ones", r32(0x40) == 0xFFFFFFFF)
+    w8(0x50, 0xC0)
+    cfgw16(0x04, cfg16(0x04) | 0x0002)
+    line("mem_off_write_dropped", r8(0x50) == 0)
+
+    // --- no DMA without bus mastering -------------------------------------
+    // Firmware left RE|TE on. A descriptor handed over with BUS_MASTER clear is
+    // never fetched: the doorbell rings and the chip cannot read memory.
+    w32(0x20, TXR & 0xFFFFFFFF)
+    w32(0x24, TXR >> 32)
+    txslot = 0
+    line("bm_off_tx_taken", send60())
+    store32(TXR, 0)
+
+    // --- D2.3 step 0 (probe-time init) ---------------------------------------
+    w32(0x38, 0)
+    w32(0x3C, 0xFFFFFFFF)
+    lineh("intr_status_acked", r32(0x3C))
+    w32(0xF0, r32(0xF0) | (1 << 19))                      // RXDV gate on
+    w8(0x37, r8(0x37) | 0x80)                             // StopReq (VER_64)
+    line("fifo_empty", wait8(0xD3, 0x30, 0x30))
+    line("intrmit_0103", (r16(0xE2) & 0x0103) == 0x0103)
+    w8(0x37, r8(0x37) & 0xF3)                             // TE|RE off
+    w8(0xD3, r8(0xD3) & 0x7F)                             // NOW_IS_OOB off
+    ocp_w(0xE8DE, ocp_r(0xE8DE) & 0xBFFF)
+    line("link_list_rdy", wait8(0xD3, 0x02, 0x02))
+    ocp_w(0xC0AA, 0x07D0)
+    lineh("ocp_c0aa", ocp_r(0xC0AA))
+    w8(0x37, 0x10)                                        // CmdReset
+    line("reset_pending_at_once", (r8(0x37) >> 4) & 1)
+    line("reset_done", wait8(0x37, 0x10, 0))
+    lineh("chipcmd_after_reset", r8(0x37))
+    // 0b: bus mastering, after the reset
+    cfgw16(0x04, cfg16(0x04) | 0x0004)
+    lineh("command_bm", cfg16(0x04))
+
+    // --- steps 3-9, the parts with an observable answer ----------------------
+    w8(0x50, 0xC0)                                        // unlock
+    line("e00e_bit13_before", (ocp_r(0xE00E) >> 13) & 1)
+    ocp_w(0xE098, 0xC302)
+    line("e00e_bit13", (ocp_r(0xE00E) >> 13) & 1)
+    lineh("bmcr", phy_r(0x0A400))
+    lineh("bmsr", phy_r(0x0A402))
+    phy_w(0xA430, phy_r(0xA430) & 0xFFFB)
+    line("phy_write_flag_fell", phy_spins < 1000)
+    ephy_w(0x19, 0x1234)
+    lineh("ephy_19", ephy_r(0x19))
+    w16(0xDA, 16384)
+    lineh("rxmaxsize", r16(0xDA))
+    // The MAC registers take a write only while Cfg9346 is unlocked -- why
+    // r8169's rtl_rar_set unlocks around its two writes. Locked: ignored.
+    w8(0x50, 0)
+    w32(0x00, 0x11111111)
+    line("mac_locked_write_ignored", r8(0) == load8(MAC))
+    w8(0x50, 0xC0)
+    // the MAC (rtl_rar_set order: MAC4 then MAC0), the ring bases high then low
+    w32(0x04, load8(MAC + 4) | (load8(MAC + 5) << 8))
+    w32(0x00, load8(MAC) | (load8(MAC + 1) << 8) | (load8(MAC + 2) << 16) | (load8(MAC + 3) << 24))
+    w32(0x24, TXR >> 32)
+    w32(0x20, TXR & 0xFFFFFFFF)
+    w32(0xE8, RXR >> 32)
+    w32(0xE4, RXR & 0xFFFFFFFF)
+    w8(0x50, 0)                                           // lock
+    i = 0
+    while i < 4 { rx_arm(i)  store32(TXR + i * 16, 0)  i = i + 1 }
+    w8(0x37, 0x0C)                                        // TE | RE
+    w32(0x44, (8 << 27) | (7 << 8) | 0x08 | 0x02)         // fetch, burst, Bcast|MyPhys
+    w32(0x40, (7 << 8) | (3 << 24))
+    lineh("txconfig_xid_kept", (r32(0x40) >> 20) & 0xFCF)
+    w32(0x40, 0xFCF00000 | (7 << 8) | (3 << 24))          // the XID's bits written as ones
+    line("txconfig_xid_readonly", ((r32(0x40) >> 20) & 0xFCF) == 0x688)
+    w32(0x40, (7 << 8) | (3 << 24))
+    w32(0xF0, r32(0xF0) & 0xFFF7FFFF)                     // RXDV gate off, LAST
+    w32(0x38, 0)
+
+    // --- send and receive ------------------------------------------------------
+    w32(0x3C, 0xFFFFFFFF)
+    txslot = 0
+    line("tx_taken", send60())
+    lineh("tx_opts1_after", load32(TXR) & 0xF000FFFF)
+    line("intr_tx_ok", (r32(0x3C) >> 2) & 1)
+    uint64 st = load32(RXR)
+    line("rx_owned_by_host", (st & OWN) == 0)
+    line("rx_first_last", (st & (FS | LS)) == (FS | LS))
+    line("rx_eor_on_slot0", (st & EOR) != 0)
+    uint64 raw = st & 0x3FFF
+    line("rx_raw_len", raw)
+    uint64 f = rxbuf(0)
+    line("rx_is_arp_reply", load8(f + 12) == 8 && load8(f + 13) == 6 && load8(f + 21) == 2)
+    line("rx_to_us", load8(f) == load8(MAC) && load8(f + 5) == load8(MAC + 5))
+    line("rx_fcs_ok", crc32(f, raw - 4) == load32(f + raw - 4))
+    line("intr_rx_ok", r32(0x3C) & 1)
+
+    // --- the RX filter: without AcceptMyPhys, a reply to us is not received ----
+    rx_arm(0)
+    w32(0x44, (8 << 27) | (7 << 8) | 0x08)
+    send60()
+    line("rx_filtered", (load32(RXR + 16) & OWN) != 0)
+    w32(0x44, (8 << 27) | (7 << 8) | 0x08 | 0x02)
+
+    // --- the RXDV gate: on, nothing is received --------------------------------
+    w32(0xF0, r32(0xF0) | (1 << 19))
+    send60()
+    line("rx_gated", (load32(RXR + 16) & OWN) != 0)
+    w32(0xF0, r32(0xF0) & 0xFFF7FFFF)
+
+    // --- RingEnd: slot 3 wraps to 0 --------------------------------------------
+    i = 0
+    uint64 ok = 1
+    while i < 5 {
+        if send60() == 0 { ok = 0 }
+        i = i + 1
+    }
+    line("tx_wrap_all_taken", ok)
+    line("rx_wrap_slot0_again", (load32(RXR) & OWN) == 0 && (load32(RXR) & 0x3FFF) == raw)
+    line("rx_eor_kept_on_slot3", (load32(RXR + 48) & EOR) != 0 && (load32(RXR + 48) & OWN) == 0)
+    // The fifth reply found no descriptor the chip owned: r8169's RxOverflow
+    // (0x10), "descriptor unavailable", in IntrStatus.
+    line("intr_rx_no_descriptor", (r32(0x3C) >> 4) & 1)
+
+    // --- a reset puts both ring pointers back at 0 and empties the FIFO -------
+    // One more send moves the TX pointer off 0 (the wrap left it there) and
+    // leaves one more reply waiting for a descriptor; after the reset the first
+    // RX descriptor armed stays the driver's until something new arrives, and
+    // the next send is taken from slot 0.
+    send60()
+    w8(0x37, 0x10)
+    wait8(0x37, 0x10, 0)
+    i = 0
+    while i < 4 { rx_arm(i)  store32(TXR + i * 16, 0)  i = i + 1 }
+    w8(0x37, 0x0C)
+    line("fifo_emptied_by_reset", (load32(RXR) & OWN) != 0)
+    txslot = 0
+    line("tx_after_reset_slot0", send60())
+
+    wrs("done\n")
+    outw(0x604, 0x2000)
+    asm { "hlt" }
+    return 0
+}

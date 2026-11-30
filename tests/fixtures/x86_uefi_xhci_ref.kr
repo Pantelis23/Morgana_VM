@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_xhci_ref.kr -- the reference xHCI driver (tests/guest/x86/xhci-ref/),
+// UEFI build, for morgana-x86 --machine=g815: the reads-only snapshot of the
+// controller as the firmware left it (the `pre.` lines -- the point-1 diff
+// against boot 5), then ExitBootServices, then all three stages on the
+// laptop's 80:14.0. Ends halted with interrupts off (morgana-x86's orderly end).
+import "../guest/x86/xhci-ref/efi.kr"
+import "../guest/x86/xhci-ref/core.kr"
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image, rdx -> st)
+    xr_snapshot()
+    uint64 s = sh_ebs(image, st)
+    if s != 0 { xr_s("E 510 ExitBootServices ")  xr_h(s)  sh_out(10) }
+    else { xr_run(3) }
+    cli()
+    hlt()
+    return 0
+}

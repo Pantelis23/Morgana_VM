@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_xhci_x2a_witness.kr -- D1's X2a on the laptop (morgana-x86
+// --machine=g815 --xhci-ebs=running): bus mastering off on every xHCI right
+// after ExitBootServices, in D1's order -- pass 1, reads only, on all three
+// (PCI COMMAND, the PCI Express capability's DEVCTL/DEVSTA if there is one,
+// USBCMD, USBSTS, USBLEGSUP, USBLEGCTLSTS); pass 2, COMMAND & ~BME where BME is
+// set (CF8, 16 bits, nothing else written); then 2 ms of the TSC; then COMMAND,
+// USBCMD and USBSTS again. What a running controller does when its bus
+// mastering is cut is unmeasured (D1 §5.2), so the expectation is one per
+// --xhci-bmecut= answer (tests/fixtures/xhci/x2a-expect-{hse,quiet}.txt).
+// AER is in extended configuration space, which CF8 cannot reach: said so, as
+// D1 says it. Ends halted with interrupts off.
+import "../guest/x86/uefi.kr"
+
+static u64[1] MSIZE
+static u64[1] MKEY
+static u64[1] DSIZE
+static u64[1] DVER
+static u8[16384] MAP
+fn cfg(uint64 bdf, uint64 off) -> uint64 { outl(0xCF8, 0x80000000 | (bdf << 8) | (off & 0xFC))  return (inl(0xCFC) & 0xFFFFFFFF) >> ((off & 3) * 8) }
+fn bar(uint64 bdf) -> uint64 { return (cfg(bdf, 0x10) & 0xFFFFFFF0) | (cfg(bdf, 0x14) << 32) }
+fn r32(uint64 a) -> uint64 { return load32(a) & 0xFFFFFFFF }
+fn reg(uint64 tag, uint64 name, uint64 v) {
+    wrs("reg ")  wrs(tag)  wr(46)  wrs(name)  wr(32)
+    uint64 i = 8
+    while i > 0 { i = i - 1  hexd((v >> (i * 4)) & 15) }
+    wr(10)
+}
+static u64[3] BDF
+static u64[3] TAG
+fn pass1(uint64 k) {
+    uint64 b = BDF[k]
+    uint64 t = TAG[k]
+    reg(t, "command", cfg(b, 4) & 0xFFFF)
+    // the PCI Express capability (id 0x10) by the capability list
+    uint64 pe = 0
+    if ((cfg(b, 4) >> 20) & 1) != 0 {
+        uint64 p = cfg(b, 0x34) & 0xFC
+        uint64 g = 0
+        while p != 0 && g < 48 { if (cfg(b, p) & 0xFF) == 0x10 { pe = p  p = 0 } else { p = (cfg(b, p) >> 8) & 0xFC }  g = g + 1 }
+    }
+    if pe == 0 { wrs("reg ")  wrs(t)  wrs(".pcie none\n") }
+    else { reg(t, "devctl", cfg(b, pe + 8) & 0xFFFF)  reg(t, "devsta", cfg(b, pe + 10) & 0xFFFF) }
+    wrs("reg ")  wrs(t)  wrs(".aer not reachable (cf8)\n")
+    uint64 a = bar(b)
+    uint64 op = a + (r32(a) & 0xFF)
+    reg(t, "usbcmd", r32(op))
+    reg(t, "usbsts", r32(op + 4))
+    reg(t, "legsup", r32(a + 0x846C))
+    reg(t, "legctlsts", r32(a + 0x8470))
+}
+fn after(uint64 k) {
+    uint64 b = BDF[k]
+    uint64 t = TAG[k]
+    uint64 a = bar(b)
+    uint64 op = a + (r32(a) & 0xFF)
+    reg(t, "after.command", cfg(b, 4) & 0xFFFF)
+    reg(t, "after.usbcmd", r32(op))
+    reg(t, "after.usbsts", r32(op + 4))
+}
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image, rdx -> st)
+    BDF[0] = 0x0068  TAG[0] = "0d"                       // 00:0d.0, 8086:7ec0
+    BDF[1] = 0x1700  TAG[1] = "17"                       // 17:00.0, 8086:5782
+    BDF[2] = 0x80A0  TAG[2] = "80"                       // 80:14.0, 8086:7f6e
+    uint64 bs = st_bs(st)
+    MSIZE[0] = 16384
+    uefi_call5(load64(bs + 56), MSIZE, MAP, MKEY, DSIZE, DVER)
+    if uefi_call4(load64(bs + 232), image, MKEY[0], 0, 0) != 0 { wrs("ExitBootServices failed\n")  cli()  hlt() }
+    uint64 k = 0
+    while k < 3 { pass1(k)  k = k + 1 }
+    k = 0
+    while k < 3 {
+        uint64 c = cfg(BDF[k], 4) & 0xFFFF
+        if (c & 4) != 0 { outl(0xCF8, 0x80000000 | (BDF[k] << 8) | 4)  outw(0xCFC, c & 0xFFFB) }
+        k = k + 1
+    }
+    uint64 t0 = rdtsc()
+    while rdtsc() - t0 < 6144000 { cpu_relax() }         // 2 ms at the laptop's 3.072 GHz
+    k = 0
+    while k < 3 { after(k)  k = k + 1 }
+    cli()
+    hlt()
+    return 0
+}

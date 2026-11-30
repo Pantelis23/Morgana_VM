@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_dump_witness.kr — the raw firmware data a q35 + OVMF machine hands
+// an application, in hex, with addresses: every configuration table entry,
+// the ACPI tables (RSDP, XSDT, each table it lists, the FACS and DSDT the FADT
+// points at), the SMBIOS 3 entry point and structure table, and the memory
+// map as GetMemoryMap returns it at entry.
+//
+// WHAT IT IS FOR: the measurement src/morgana-q35.kr's tables are generated
+// from (scripts/q35-tables.sh), and the memory map Task 6 pins. It is not a
+// comparison row -- the facts witness is -- because these bytes include
+// OVMF's pool addresses, which move with the application's own size.
+//
+// Format, one record per line:
+//   cfg <guid-hex> <addr>
+//   blob <name> <addr> <len> <hex...>
+//   map <type> <start> <pages> <attr>
+
+import "../guest/x86/uefi.kr"
+
+static u8[65536] MAP
+static u64[1] MSIZE
+static u64[1] MKEY
+static u64[1] DSIZE
+static u64[1] DVER
+
+fn blob(uint64 name, uint64 a, uint64 n) {
+    wrs("blob ")  wrs(name)  wr(32)  wrhex(a)  wr(32)  wrd(n)  wr(32)
+    wrbytes(a, n)
+    wr(10)
+}
+fn sig(uint64 t) -> uint64 {
+    // a four-character name in a static buffer
+    store8(SIGB, load8(t))  store8(SIGB + 1, load8(t + 1))  store8(SIGB + 2, load8(t + 2))  store8(SIGB + 3, load8(t + 3))
+    store8(SIGB + 4, 0)
+    return SIGB
+}
+static u8[8] SIGB
+fn ptline(uint64 s, uint64 e, uint64 z, uint64 f) {
+    wrs("pt ")  wrhex(s)  wr(32)  wrhex(e)  wr(32)  wrhex(z)  wr(32)  wrhex(f)  wr(10)
+}
+fn cfg32(uint64 bdf, uint64 off) -> uint64 {
+    outl(0xCF8, 0x80000000 | (bdf << 8) | (off & 0xFC))
+    return inl(0xCFC) & 0xFFFFFFFF
+}
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 bs = st_bs(st)
+    // the map first, before this app prints anything that could allocate
+    MSIZE[0] = 65536
+    uint64 s = uefi_call5(load64(bs + 56), MSIZE, MAP, MKEY, DSIZE, DVER)
+    wrs("---\n")
+    lineh("image", image)
+    lineh("st", st)
+    lineh("map_status", s)
+    uint64 n = MSIZE[0] / DSIZE[0]
+    uint64 i = 0
+    while i < n {
+        uint64 d = MAP + i * DSIZE[0]
+        wrs("map ")  wrd(load32(d))  wr(32)  wrhex(load64(d + 8))  wr(32)  wrhex(load64(d + 24))  wr(32)  wrhex(load64(d + 32))  wr(10)
+        i = i + 1
+    }
+    n = st_ncfg(st)
+    i = 0
+    while i < n {
+        uint64 e = st_cfg(st) + i * 24
+        wrs("cfg ")  wrbytes(e, 16)  wr(32)  wrhex(load64(e + 16))  wr(10)
+        i = i + 1
+    }
+    uint64 rsdp = cfg_find(st, GUID_ACPI20_LO, GUID_ACPI20_HI)
+    if rsdp != 0 {
+        blob("RSDP", rsdp, 36)
+        uint64 x = load64(rsdp + 24)
+        blob("XSDT", x, load32(x + 4))
+        uint64 xn = (load32(x + 4) - 36) / 8
+        i = 0
+        while i < xn {
+            uint64 t = load64(x + 36 + i * 8)
+            blob(sig(t), t, load32(t + 4))
+            if load32(t) == 0x50434146 {
+                uint64 facs = load32(t + 36)
+                if load64(t + 132) != 0 { facs = load64(t + 132) }
+                uint64 dsdt = load32(t + 40)
+                if load64(t + 140) != 0 { dsdt = load64(t + 140) }
+                if facs != 0 { blob("FACS", facs, load32(facs + 4)) }
+                if dsdt != 0 { blob("DSDT", dsdt, load32(dsdt + 4)) }
+            }
+            i = i + 1
+        }
+        uint64 r = load32(rsdp + 16)
+        if r != 0 { blob("RSDT", r, load32(r + 4)) }
+    }
+    uint64 sm = cfg_find(st, GUID_SMBIOS3_LO, GUID_SMBIOS3_HI)
+    if sm != 0 {
+        blob("SM3E", sm, load8(sm + 6))
+        blob("SM3T", load64(sm + 16), load32(sm + 12))
+    }
+    uint64 sm2 = cfg_find(st, 0x11D32D88EB9D2D31, 0x4DC13F279000169A)
+    if sm2 != 0 {
+        blob("SM2E", sm2, load8(sm2 + 5))
+        blob("SM2T", load32(sm2 + 24), load16(sm2 + 22))
+    }
+    uint64 r1 = cfg_find(st, 0x11D32D88EB9D2D30, 0x4DC13F279000169A)
+    if r1 != 0 { blob("RSD1", r1, 20) }
+    // THE PAGE TABLES at CR3, walked: runs of leaves with the same size and
+    // flags (P RW US PWT PCD A D PS G, and NX), printed as
+    //   pt <start> <end> <leaf-size> <flags>
+    // plus a count of leaves whose frame is not their own address.
+    uint64 cr3 = read_cr3() & 0x000FFFFFFFFFF000
+    lineh("cr3", cr3)
+    uint64 rs = 0
+    uint64 re = 0
+    uint64 rz = 0
+    uint64 rf = 0
+    uint64 nonid = 0
+    uint64 i4 = 0
+    while i4 < 512 {
+        uint64 e4 = load64(cr3 + i4 * 8)
+        if (e4 & 1) != 0 {
+            uint64 p3 = e4 & 0x000FFFFFFFFFF000
+            uint64 i3 = 0
+            while i3 < 512 {
+                uint64 e3 = load64(p3 + i3 * 8)
+                uint64 va3 = (i4 << 39) | (i3 << 30)
+                if (e3 & 1) != 0 {
+                    if (e3 & 0x80) != 0 {
+                        if (e3 & 0x000FFFFFC0000000) != va3 { nonid = nonid + 1 }
+                        uint64 fl = e3 & 0x80000000000001FF
+                        if re == va3 && rz == 0x40000000 && rf == fl { re = re + 0x40000000 }
+                        else { if re != 0 || rs != 0 { ptline(rs, re, rz, rf) }  rs = va3  re = va3 + 0x40000000  rz = 0x40000000  rf = fl }
+                    } else {
+                        uint64 p2 = e3 & 0x000FFFFFFFFFF000
+                        uint64 i2 = 0
+                        while i2 < 512 {
+                            uint64 e2 = load64(p2 + i2 * 8)
+                            uint64 va2 = va3 | (i2 << 21)
+                            if (e2 & 1) != 0 {
+                                if (e2 & 0x80) != 0 {
+                                    if (e2 & 0x000FFFFFFFE00000) != va2 { nonid = nonid + 1 }
+                                    uint64 fl2 = e2 & 0x80000000000001FF
+                                    if re == va2 && rz == 0x200000 && rf == fl2 { re = re + 0x200000 }
+                                    else { if re != 0 || rs != 0 { ptline(rs, re, rz, rf) }  rs = va2  re = va2 + 0x200000  rz = 0x200000  rf = fl2 }
+                                } else {
+                                    uint64 p1 = e2 & 0x000FFFFFFFFFF000
+                                    uint64 i1 = 0
+                                    while i1 < 512 {
+                                        uint64 e1 = load64(p1 + i1 * 8)
+                                        uint64 va1 = va2 | (i1 << 12)
+                                        if (e1 & 1) != 0 {
+                                            if (e1 & 0x000FFFFFFFFFF000) != va1 { nonid = nonid + 1 }
+                                            uint64 fl1 = e1 & 0x800000000000017F
+                                            if re == va1 && rz == 0x1000 && rf == fl1 { re = re + 0x1000 }
+                                            else { if re != 0 || rs != 0 { ptline(rs, re, rz, rf) }  rs = va1  re = va1 + 0x1000  rz = 0x1000  rf = fl1 }
+                                        }
+                                        i1 = i1 + 1
+                                    }
+                                }
+                            }
+                            i2 = i2 + 1
+                        }
+                    }
+                }
+                i3 = i3 + 1
+            }
+        }
+        i4 = i4 + 1
+    }
+    if re != 0 { ptline(rs, re, rz, rf) }
+    line("pt_nonidentity", nonid)
+    // bus 0's functions: the whole 256-byte configuration space of each
+    uint64 dev = 0
+    while dev < 32 {
+        uint64 fun = 0
+        uint64 nfn = 1
+        while fun < nfn {
+            uint64 bdf = (dev << 3) | fun
+            uint64 id = cfg32(bdf, 0)
+            if (id & 0xFFFF) != 0xFFFF {
+                if fun == 0 { if ((cfg32(bdf, 0x0C) >> 23) & 1) != 0 { nfn = 8 } }
+                wrs("pcicfg ")  wrhex2(dev)  wr(46)  wrd(fun)  wr(32)
+                uint64 r = 0
+                while r < 256 {
+                    uint64 v = cfg32(bdf, r)
+                    wrhex2(v & 255)  wrhex2((v >> 8) & 255)  wrhex2((v >> 16) & 255)  wrhex2((v >> 24) & 255)
+                    r = r + 4
+                }
+                wr(10)
+            }
+            fun = fun + 1
+        }
+        dev = dev + 1
+    }
+    wrs("done\n")
+    power_off(0x604)
+    loop { asm { "hlt" } }
+    return 0
+}

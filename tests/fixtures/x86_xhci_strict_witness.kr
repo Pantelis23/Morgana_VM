@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_xhci_strict_witness.kr -- the xHCI model's strictness (src/morgana-xhci.kr),
+// one violation a letter, read from COM1, under morgana-x86 --xhci:
+//
+//   a  Address Device on a slot not enabled          cc 11 (§4.6.5)
+//   b  an input context without A0                   cc 5, TRB Error (QEMU's; §4.6.5 says 17)
+//   c  a reserved TRB type on the command ring       cc 5 (§4.6)
+//   d  ERSTBA outside RAM                            stop: DMA outside RAM
+//   e  HCRST while running                           stop (§5.4.1 undefined; P-022)
+//   f  a byte write to USBCMD                        stop (§5.1; P-024)
+//   h  a doorbell for a disabled endpoint            stop (§4.7 undefined; P-025)
+//   i  Configure Endpoint on a Default slot          cc 19 (§4.6.6)
+//   j  a Data stage TRB longer than 64 KiB           cc 5 (§4.11.2.2's limit; P-026)
+//   k  17 events without ERDP moving                 cc 21 at the last free entry, then nothing (§4.9.4)
+//   l  Reset Endpoint on a Running EP0               cc 19 (§4.6.8: only a Halted endpoint)
+//   m  after Event Ring Full, the ring drained       the next No Op completes (§4.9.4: posting resumes)
+//   n  Address Device (BSR 0) on a port never reset  cc 4, USB Transaction Error (no enabled port)
+//   o  Address Device with an EP0 MPS of 512 on FS    cc 17, Parameter Error (§6.2.3: not legal at that speed)
+//   p  GET_DESCRIPTOR(18) with MPS0 64 to an MPS0-8   cc 13 Short Packet: the device's 8-byte packet ends it
+//   r  a doorbell with bus mastering off              stop (the controller cannot fetch its ring)
+//   s  CRCR outside RAM, then a command               stop: DMA outside RAM
+//
+// Each letter brings the controller up with the reference driver's stage 1
+// (tests/guest/x86/xhci-ref/core.kr) and then breaks one rule. What the
+// driver sees is printed `status=<cc>`; a stop is morgana-x86's last line.
+import "../guest/x86/xhci-ref/mb.kr"
+import "../guest/x86/xhci-ref/core.kr"
+
+fn st_out(uint64 cc) { xr_s("status=")  xr_hx(cc, 2)  sh_out(10) }
+// the next event of type `ty`; its completion code, or 0xFF when none came
+fn st_cc(uint64 ty) -> uint64 {
+    if xr_ev_wait(ty, 50) == 0 { return 0xFF }
+    return xr_ev_cc()
+}
+fn st_cmd(uint64 p, uint64 ctl) -> uint64 {
+    xr_cmd_put(p, 0, ctl)
+    xr_w32(xr_dbr, 0)
+    return st_cc(33)
+}
+// a slot, enabled, its DCBAA entry and EP0 ring set: port 5 (usb-kbd)
+fn st_slot() -> uint64 {
+    st_cmd(0, 9 << 10)
+    xr_slot = (xr_ev_c >> 24) & 0xFF
+    xr_port = 5
+    xr_psiv = 1
+    xr_mps0 = 8
+    xr_in = sh_alloc(33 * 64, 64, 0)
+    xr_out = sh_alloc(32 * 64, 64, 0)
+    store64(xr_dcbaa + xr_slot * 8, xr_out)
+    xr_ep0 = sh_alloc(XR_RING * 16, 64, 0)
+    xr_ep0_i = 0
+    xr_ep0_c = 1
+    xr_buf = sh_alloc(4096, 4096, 0)
+    return xr_slot
+}
+
+fn main() -> uint64 {
+    while (inb(0x3FD) & 1) == 0 { }
+    uint64 l = inb(0x3F8)
+    if l == 100 {                                         // d: before the run
+        xr_find()
+        xr_caps()
+        xr_w32(xr_rt + 0x28, 1)
+        xr_w32(xr_rt + 0x30, 0xF0000000)
+        xr_w32(xr_rt + 0x34, 0)
+        xr_s("not stopped\n")
+        outw(0x604, 0x2000)
+        return 0
+    }
+    if xr_stage1() != 0 { xr_s("no controller\n")  outw(0x604, 0x2000)  return 0 }
+    if l == 97 { st_out(st_cmd(xr_in, (5 << 24) | (11 << 10))) }
+    if l == 98 {
+        st_slot()
+        xr_in_build(2)
+        st_out(st_cmd(xr_in, (xr_slot << 24) | (11 << 10) | 0x200))
+    }
+    if l == 99 { st_out(st_cmd(0, 30 << 10)) }
+    if l == 101 { xr_w32(xr_op, 3) }
+    if l == 102 { store8(xr_op, 1) }
+    if l == 104 { xr_w32(xr_dbr + 4, 1) }
+    if l == 105 {
+        st_slot()
+        xr_in_build(3)
+        st_cmd(xr_in, (xr_slot << 24) | (11 << 10) | 0x200)
+        xr_in_build(9)
+        st_out(st_cmd(xr_in, (xr_slot << 24) | (12 << 10)))
+    }
+    if l == 106 {
+        st_slot()
+        xr_in_build(3)
+        st_cmd(xr_in, (xr_slot << 24) | (11 << 10) | 0x200)
+        xr_ep0_put(0x01000680 | (18 << 48), 8, (3 << 16) | (2 << 10) | 0x40)
+        xr_ep0_put(xr_buf, 0x10001, (1 << 16) | (3 << 10) | 0x24)
+        xr_ep0_put(0, 0, (4 << 10) | 0x20)
+        xr_w32(xr_dbr + xr_slot * 4, 1)
+        st_out(st_cc(32))
+    }
+    if l == 107 {
+        // 17 No Ops, ERDP left where stage 1 put it (entry 1): 15 events fill
+        // entries 1-15, the ring wraps, entry 0 -- the last free one -- takes
+        // the Event Ring Full Error in the flipped cycle, and the 17th is lost:
+        // entry 1 keeps the first No Op's cycle
+        uint64 i = 0
+        while i < 17 { xr_cmd_put(0, 0, 23 << 10)  xr_w32(xr_dbr, 0)  i = i + 1 }   // one at a time: the command ring holds 15
+        sh_usleep(1000)
+        uint64 c0 = xr_r32(xr_er + 12)
+        if (c0 & 1) == (xr_er_c ^ 1) && ((c0 >> 10) & 63) == 37 { st_out((xr_r32(xr_er + 8) >> 24) & 0xFF) } else { st_out(0xFE) }
+        xr_s("then=")  xr_hx((xr_r32(xr_er + 16 + 12) & 1) ^ xr_er_c, 2)  sh_out(10)
+    }
+    if l == 109 {
+        // letter k's 17, then every event drained and ERDP moved to the
+        // enqueue; then one more No Op
+        uint64 i = 0
+        while i < 17 { xr_cmd_put(0, 0, 23 << 10)  xr_w32(xr_dbr, 0)  i = i + 1 }
+        sh_usleep(1000)
+        while xr_ev_take() != 0 { }
+        st_out(st_cmd(0, 23 << 10))
+    }
+    if l == 110 {
+        st_slot()
+        xr_in_build(3)
+        st_out(st_cmd(xr_in, (xr_slot << 24) | (11 << 10)))
+    }
+    if l == 111 {
+        st_slot()
+        xr_mps0 = 512
+        xr_in_build(3)
+        st_out(st_cmd(xr_in, (xr_slot << 24) | (11 << 10) | 0x200))
+    }
+    if l == 112 {
+        st_slot()
+        xr_mps0 = 64
+        xr_in_build(3)
+        st_cmd(xr_in, (xr_slot << 24) | (11 << 10) | 0x200)
+        xr_ep0_put(0x01000680 | (18 << 48), 8, (3 << 16) | (2 << 10) | 0x40)
+        xr_ep0_put(xr_buf, 18, (1 << 16) | (3 << 10) | 0x24)
+        xr_ep0_put(0, 0, (4 << 10) | 0x20)
+        xr_w32(xr_dbr + xr_slot * 4, 1)
+        st_out(st_cc(32))
+    }
+    if l == 114 {
+        sh_cfg_wr(xr_bdf, 4, 2, sh_cfg_rd(xr_bdf, 4, 2) & 0xFFFB)
+        xr_cmd_put(0, 0, 23 << 10)
+        xr_w32(xr_dbr, 0)
+    }
+    if l == 115 {
+        xr_w32(xr_op, 0)
+        sh_usleep(100)
+        xr_w32(xr_op + 0x18, 0xF0000001)
+        xr_w32(xr_op + 0x1C, 0)
+        xr_w32(xr_op, 1)
+        xr_w32(xr_dbr, 0)
+    }
+    if l == 108 {
+        st_slot()
+        xr_in_build(3)
+        st_cmd(xr_in, (xr_slot << 24) | (11 << 10) | 0x200)
+        st_out(st_cmd(0, (xr_slot << 24) | (1 << 16) | (14 << 10)))
+    }
+    outw(0x604, 0x2000)
+    return 0
+}

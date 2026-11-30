@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_g815memtype_witness.kr -- what a framebuffer store costs under
+// --machine=g815, by its effective memory type, against
+// tests/fixtures/g815/memtype-expect.txt. The same byte loop (fill) runs three
+// times between rdtsc reads:
+//   into RAM (WB): the loop's own instructions -- the reference;
+//   into the GOP framebuffer through the firmware's mapping (PAT index 0, WB,
+//     under MTRR3 UC: UC, boot 4's condition): one bus transaction a store;
+//   into the framebuffer after the witness programs PAT entry 4 WC and sets the
+//     PDE's PAT bit (0x1083, the boot-5 kernel's FB-WC): WC over MTRR UC stays WC -- one
+//     transaction per 64-byte line.
+// Printed: each charge over the RAM reference (in TSC cycles), and that a
+// `rep movsb` of N bytes takes at least N cycles (one per repetition).
+import "../guest/x86/uefi.kr"
+
+static u8[8192] ram
+static uint64 FB = 0xE400000000
+static uint64 N = 4096
+
+fn fill(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n { store8(p + i, i & 0xFF)  i = i + 1 }
+}
+fn timed(uint64 p) -> uint64 {
+    uint64 t0 = rdtsc()
+    fill(p, N)
+    return rdtsc() - t0
+}
+
+fn main() -> uint64 {
+    wrs("---\n")
+    uint64 d_ram = timed(ram)
+    uint64 d_uc = timed(FB)
+    uint64 src = ram
+    uint64 dst = ram + 4096
+    uint64 n = N
+    uint64 t0 = rdtsc()
+    asm { "0xF3 0xA4" } in(src -> rsi, dst -> rdi, n -> rcx)        // rep movsb
+    uint64 d_rep = rdtsc() - t0
+    // WC: PAT entry 4 = 01, the framebuffer's 2 MiB PDE's PAT bit, CR3 reloaded
+    wrmsr(0x277, 0x0007040100070406)
+    // one store now, under the new PAT and the old PDE (still UC), so a model
+    // that kept that page's type past the CR3 reload below would charge the
+    // WC loop as UC
+    store8(FB, 0)
+    uint64 cr3 = read_cr3() & 0xFFFFFFFFFF000
+    uint64 pdpt = load64(cr3 + ((FB >> 39) & 511) * 8) & 0xFFFFFFFFFF000
+    uint64 pd = load64(pdpt + ((FB >> 30) & 511) * 8) & 0xFFFFFFFFFF000
+    uint64 pdea = pd + ((FB >> 21) & 511) * 8
+    store64(pdea, load64(pdea) | 0x1000)
+    write_cr3(cr3)
+    uint64 d_wc = timed(FB)
+    line("charge_uc", d_uc - d_ram)
+    line("charge_wc", d_wc - d_ram)
+    if d_wc > d_ram { line("uc_over_wc", (d_uc - d_ram) / (d_wc - d_ram)) } else { line("uc_over_wc", 0) }
+    line("rep_cycles_at_least_n", d_rep >= N)
+    wrs("done\n")
+    asm { "cli" }
+    loop { asm { "hlt" } }
+    return 0
+}

@@ -1,0 +1,6 @@
+---
+charge_uc=1257472
+charge_wc=19648
+uc_over_wc=64
+rep_cycles_at_least_n=1
+done

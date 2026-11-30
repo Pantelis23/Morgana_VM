@@ -1,0 +1,18 @@
+--- a/core.kr
++++ b/core.kr
+@@ -623,14 +623,7 @@
+     xr_desc_line("device8", 8)
+     uint64 mps = load8(xr_buf + 7)
+     if mps == 9 { mps = 512 }
+-    if mps != xr_mps0 {
+-        // Evaluate Context (§4.6.7): type 13, A1 with the new MPS0.
+-        xr_mps0 = mps
+-        xr_reg("evaluate.mps0", mps)
+-        xr_in_build(2)
+-        cc = xr_command(xr_in, 0, (xr_slot << 24) | (13 << 10))
+-        if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+-    }
++    // BROKEN (broken-no-evaluate.patch): MPS0 is never re-evaluated
+     // Address Device, BSR 0: SET_ADDRESS goes out (§4.6.5). The EP0 ring
+     // continues where it was (its dequeue is what the input context names
+     // again: rebuild it at the current enqueue).

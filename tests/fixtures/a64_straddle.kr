@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_straddle.kr -- loads and stores that cross a 64 KiB boundary.
+//
+// WHY: morgana-a64's guest RAM is a table of 64 KiB chunks, each allocated on
+// first write. An access that crosses from one chunk into the next has to read
+// or write BOTH, and the easy bug is the one that touches only the first. So
+// every width (2, 4 and 8 bytes) is stored across the boundary at 0x41000000,
+// at each possible split, and read back whole and byte by byte; and an address
+// that was never written is read, which must be zero.
+//
+// UNALIGNED, SO THE MMU IS ON. With translation off every data access is
+// Device memory, where an unaligned access is an alignment fault on real
+// hardware and under QEMU. The guest library's identity map makes RAM Normal
+// memory, where SCTLR.A = 0 permits them. Compared with QEMU byte for byte
+// (test.sh); the transcript prints values, never verdicts.
+import "../../ci/.krc/kernrift/std/uart_pl011.kr"
+import "../../ci/.krc/kernrift/std/cstr.kr"
+import "../guest/arm64/a64_vectors.kr"
+import "../guest/arm64/mmu_arm64.kr"
+
+static u8[32] NB
+static u8[32] HB
+static u8[8] ONEC
+fn putc(uint64 c) { store8(ONEC, c)  write(1, ONEC, 1) }
+fn puts(uint64 s) { write(1, s, str_len(s)) }
+fn nl() { putc(10) }
+fn putsn(uint64 s) { puts(s)  nl() }
+fn put_hex(uint64 v) { cstr_u64_hex0x(HB, 32, v, 16)  puts(HB) }
+@builtin_override
+fn print(uint64 v) -> uint64 { put_hex(v)  return 0 }
+
+fn a64_fault_after_report() {
+    putsn("STRADDLE DONE")
+    while 1 { }
+}
+
+static uint64 EDGE = 0x41000000
+
+// The bytes either side of the edge, low address first.
+fn bytes_around() {
+    uint64 i = 0
+    puts("  bytes")
+    while i < 16 {
+        putc(32)
+        cstr_u64_hex0x(HB, 32, load8(EDGE - 8 + i), 2)
+        puts(HB)
+        i = i + 1
+    }
+    nl()
+}
+
+fn clear_edge() {
+    uint64 i = 0
+    while i < 16 { store8(EDGE - 8 + i, 0)  i = i + 1 }
+}
+
+fn main() -> uint64 {
+    pl011_init()
+    putsn("=== straddle ===")
+    a64_vectors_init()
+    mmu_program()
+    mmu_activate()
+
+    // Never written: a whole chunk that reads as zero.
+    puts("unwritten ")  put_hex(load64(0x48100000))  nl()
+
+    uint64 k = 1
+    while k < 8 {
+        clear_edge()
+        store64(EDGE - k, 0x8877665544332211)
+        puts("st64 split ")  put_hex(k)  puts(" read ")  put_hex(load64(EDGE - k))  nl()
+        bytes_around()
+        k = k + 1
+    }
+    k = 1
+    while k < 4 {
+        clear_edge()
+        store32(EDGE - k, 0xDDCCBBAA)
+        puts("st32 split ")  put_hex(k)  puts(" read ")  put_hex(load32(EDGE - k))  nl()
+        bytes_around()
+        k = k + 1
+    }
+    clear_edge()
+    store16(EDGE - 1, 0xF00D)
+    puts("st16 split 1 read ")  put_hex(load16(EDGE - 1))  nl()
+    bytes_around()
+
+    // Bytes written one at a time on each side, then read across the edge.
+    clear_edge()
+    store8(EDGE - 2, 0x12)  store8(EDGE - 1, 0x34)  store8(EDGE, 0x56)  store8(EDGE + 1, 0x78)
+    puts("ld64 across ")  put_hex(load64(EDGE - 4))  nl()
+    puts("ld32 across ")  put_hex(load32(EDGE - 2))  nl()
+    puts("ld16 across ")  put_hex(load16(EDGE - 1))  nl()
+
+    putsn("STRADDLE DONE")
+    while 1 { }
+    return 0
+}

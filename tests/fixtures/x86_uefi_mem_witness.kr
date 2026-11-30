@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_mem_witness.kr — the memory services, as a UEFI application uses
+// them: GetMemoryMap (too small first, then for real), AllocatePool, the TPL,
+// and ExitBootServices with a stale key and then a fresh one. Compared with
+// QEMU+OVMF from its `---` line.
+//
+// IT PRINTS WHAT EVERY UEFI FIRMWARE MUST AGREE ON, NOT OVMF'S EXACT MAP: the
+// map's figures move with the application's own size and allocations, and
+// matching them exactly is the kernel row's business for its fixed ESP
+// (the design's "one fixed ESP" rule). Bounds, shapes and statuses here.
+//
+// GetMemoryMap has FIVE arguments: the fifth (DescriptorVersion*) is on the
+// stack above the shadow space, so a firmware reading it from the wrong slot
+// writes the version somewhere else and desc_ver reads 0.
+
+import "../guest/x86/uefi.kr"
+
+static u8[65536] MAP
+static u64[1] MSIZE
+static u64[1] MKEY
+static u64[1] DSIZE
+static u64[1] DVER
+static u64[1] POOL
+
+fn getmap(uint64 bs, uint64 cap) -> uint64 {
+    MSIZE[0] = cap
+    DVER[0] = 0
+    return uefi_call5(load64(bs + 56), MSIZE, MAP, MKEY, DSIZE, DVER)
+}
+// The type of the descriptor holding address a, or 99.
+fn type_of(uint64 a) -> uint64 {
+    uint64 n = MSIZE[0] / DSIZE[0]
+    uint64 i = 0
+    while i < n {
+        uint64 d = MAP + i * DSIZE[0]
+        uint64 s = load64(d + 8)
+        uint64 e = s + load64(d + 24) * 4096
+        if a >= s && a < e { return load32(d) }
+        i = i + 1
+    }
+    return 99
+}
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 bs = st_bs(st)
+    wrs("---\n")
+    // too small: no buffer at all
+    uint64 s = getmap(bs, 0)
+    lineh("map_too_small_status", s)
+    line("map_needed_nonzero", MSIZE[0] != 0)
+    // big enough, but no buffer; and no size pointer at all
+    MSIZE[0] = 65536
+    s = uefi_call5(load64(bs + 56), MSIZE, 0, MKEY, DSIZE, DVER)
+    lineh("map_null_buffer_status", s)
+    s = uefi_call5(load64(bs + 56), 0, MAP, MKEY, DSIZE, DVER)
+    lineh("map_null_size_status", s)
+    s = getmap(bs, 65536)
+    lineh("map_status", s)
+    line("desc_size", DSIZE[0])
+    line("desc_ver", DVER[0])
+    // NOT SORTED: the UEFI spec does not ask for it, and OVMF's map is not
+    // (measured: a first version of this line said sorted, and OVMF printed
+    // 0). What every firmware owes is descriptors that do not overlap, start
+    // on a page, and are not empty -- checked pairwise.
+    uint64 n = MSIZE[0] / DSIZE[0]
+    uint64 ok = 1
+    uint64 above = 0
+    uint64 conv = 0
+    uint64 i = 0
+    while i < n {
+        uint64 d = MAP + i * DSIZE[0]
+        uint64 t = load32(d)
+        uint64 ps = load64(d + 8)
+        uint64 np = load64(d + 24)
+        if (ps & 0xFFF) != 0 || np == 0 { ok = 0 }
+        uint64 j = i + 1
+        while j < n {
+            uint64 e = MAP + j * DSIZE[0]
+            uint64 qs = load64(e + 8)
+            uint64 qe = qs + load64(e + 24) * 4096
+            if ps < qe && qs < ps + np * 4096 { ok = 0 }
+            j = j + 1
+        }
+        if t == 7 {
+            conv = conv + np * 4096
+            if ps >= 0x100000000 { above = 1 }
+        }
+        i = i + 1
+    }
+    line("nonoverlapping_aligned_nonempty", ok)
+    line("has_conventional_above_4g", above)
+    line("conventional_mib_ge_3000", conv >= 3000 * 1048576)
+    line("conventional_mib_lt_4096", conv < 4096 * 1048576)
+    uint64 oldkey = MKEY[0]
+    // a pool, in LoaderData (2)
+    s = uefi_call4(load64(bs + 64), 2, 4096, POOL, 0)
+    lineh("pool_status", s)
+    s = getmap(bs, 65536)
+    line("pool_in_loader_data", type_of(POOL[0]) == 2)
+    line("key_moved", MKEY[0] != oldkey)
+    // the TPL
+    uint64 old = uefi_call4(load64(bs + 24), 16, 0, 0, 0)
+    line("tpl_old", old)
+    uefi_call4(load64(bs + 32), old, 0, 0, 0)
+    // ExitBootServices: a stale key is refused, a fresh one accepted
+    s = uefi_call4(load64(bs + 232), image, oldkey, 0, 0)
+    lineh("ebs_stale_key_status", s)
+    s = getmap(bs, 65536)
+    s = uefi_call4(load64(bs + 232), image, MKEY[0], 0, 0)
+    lineh("ebs_fresh_status", s)
+    wrs("done\n")
+    power_off(0x604)
+    loop { asm { "hlt" } }
+    return 0
+}

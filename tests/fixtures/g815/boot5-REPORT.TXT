@@ -1,0 +1,150 @@
+ApexRift boot diagnostics, build 261109-0226-laptop5+diag
+  code segment  0x0000000000000038
+  system table  0x0000000063f58018
+  kernel code   0x000000004761a3aa
+  stack         0x000000004ad966a0
+  CR0           0x0000000080010013
+  CR4           0x0000000000000668
+  EFER          0x0000000000000d00
+  GOP           2560x1600 pitch 4096 at 0x000000e400000000
+  /bin from ESP krc 1335264  kr 16520  kernel.img 2150920
+  memory map    79 entries, usable 64635 MiB, highest 0x0000001080000000
+    type 7 at 0x0000000000100000 pages 0x0000000000042e16
+    type 7 at 0x0000000042f96000 pages 0x0000000000004462
+    type 1 at 0x0000000047606000 pages 0x000000000000020f  <- kernel code
+    type 4 at 0x0000000047a57000 pages 0x0000000000003341  <- stack
+    type 7 at 0x0000000100000000 pages 0x0000000000f80000
+  largest free  0x0000000100000000
+    length      0x0000000f00000000
+  identity map  64 GiB, code and stack inside it
+  framebuffer   mapped, 2 extra table(s)
+  pci           38 functions
+  nic           8086:272b at 81:00.0 cmd 0006 pm D0 bar0 b8100000 64-bit
+  nic           10ec:8125 at 82:00.0 cmd 0007 pm D0 bar2 b8000000 64-bit
+  nic regs      xid 688 chipcmd 0c mcu 12 phystatus e3 mac 02:00:00:00:00:01 misc.rxdv 0
+  vtd           optin=1 drhd 2
+  vtd unit      fc800000 gfx tes=1 prs=0 plmr/phmr=1 ires=0 cfis=0
+  vtd unit      fc810000 all tes=1 prs=0 plmr/phmr=1 ires=0 cfis=0
+  memtype       pat 0007040600070406 mtrr.def c06
+  memtype bar   b8100000 mtrr0 80000000/3ff80000000 type UC
+  memtype bar   b8000000 mtrr0 80000000/3ff80000000 type UC
+  memtype fb    e400000000 mtrr3 8000000000/38000000000 type UC
+  memtype fb    firmware pat idx 0 WB mtrr UC -> UC; kernel: WC over 13 x 2 MiB -> WC
+  netcon        netcon.cfg absent  arsh.key absent  arsh.auth absent
+  cpu           fam 06 model c6 step 2  maxleaf 23  ext 80000008  hv 0
+  cpu feat      apic 1 x2apic 1 tscdl 1 arat 1 invtsc 1 archcap 1
+  cpuid 15      den 2 num 160 crystal 38400000 Hz
+  cpuid 16      base 3100 MHz max 5400 MHz bus 100 MHz
+  apic base     fee00d00 bsp 1 en 1 x2apic 1  xapic lock 1
+  apic regs     id 0 ver 1060015 svr 10f lvt.timer 20005 lint0 700 lint1 400 lvt.err 10000 init ffffffff cur f2fe8146 div 0 lvt.thm 10000 lvt.pmc 10000 lvt.cmci 10000
+  apic timer    cur 4076765211 -> 4076745901 across 1 ms Stall
+  apic verdict  svr.en 1 lint0 extint -> 8259 delivered
+  madt          lapic fee00000 flags 1 (pcat 1)  cpus 24/48 (x2 48)  ovr none
+  madt ioapic   id 2 at fec00000 gsi 0
+  madt iso      irq 0 -> gsi 2 flags 0
+  madt iso      irq 9 -> gsi 9 flags d
+  madt nmi      uid ffffffff lint1 flags d (x2)
+  fadt          boot_arch 0 (8042 0)  pmtmr x_blk 1808 len 4 ext 0
+  pmtmr         12231821 -> 12235421 (+3600) across 1 ms Stall
+  hpet          table at fed00000 id 8086a201 min 128  memtype UC  gcap 31aba858086a701 conf 1 counter 208695054 -> 208714122
+  tsc           3072909920 Hz across a 50 ms Stall   pmtmr says 3072553698   hpet says 3125935138
+  tsc raw       pm 12235454 -> 12414452 in 153645496 cycles   hpet 208714209 -> 209657753 in 153617570 cycles
+  xhci          8086:7ec0 at 00:0d.0 cmd 0006 pm D0 bar0 e833060000 64-bit
+  xhci caps     caplen 80 hci 0120 hcs1 03000840 hcs2 14200054 hcs3 01b00000
+  xhci caps     hcc1 20007fc1 hcc2 000000fd dboff 3000 rtsoff 2000 (slots 64 intrs 8 ac64 1 csz 0)
+  xhci op       usbcmd 0000000d usbsts 00000000 config 00000040 ports 3
+  xhci ext      02@8000 02@8020 c0@8070 01@846c c6@84f4 c7@8500 c2@8600 0a@8700
+  xhci ext      c3@8740 d1@8800 ce@8900 c8@8cfc c9@8e10 ca@8e58 cc@90a0 cd@91b0 ... 3 more
+  xhci proto    at 8000 rev 02.00 name 20425355 ports 1-1 (1) psic 3 slot 0
+  xhci proto    at 8020 rev 03.20 name 20425355 ports 2-3 (2) psic 4 slot 0
+  xhci legacy   at 846c bios-owned 1 os-owned 0 usblegctlsts 00000000
+  xhci port 1   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 2   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 3   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci          8086:5782 at 17:00.0 cmd 0006 pm D0 bar0 8e000000 64-bit
+  xhci caps     caplen 80 hci 0120 hcs1 04000840 hcs2 14200054 hcs3 00dc000a
+  xhci caps     hcc1 20007fc1 hcc2 000000fd dboff 3000 rtsoff 2000 (slots 64 intrs 8 ac64 1 csz 0)
+  xhci op       usbcmd 00000009 usbsts 00000000 config 00000040 ports 4
+  xhci ext      02@8000 02@8020 c0@8070 01@846c c6@84f4 c7@8500 c2@8600 0a@8700
+  xhci ext      c3@8740 d1@8800 ce@8900 c8@8cfc c9@8e10 ca@8e58 cc@90a0 cd@91b0 ... 2 more
+  xhci proto    at 8000 rev 02.00 name 20425355 ports 1-2 (2) psic 3 slot 0
+  xhci proto    at 8020 rev 03.20 name 20425355 ports 3-4 (2) psic 4 slot 0
+  xhci legacy   at 846c bios-owned 1 os-owned 0 usblegctlsts 00000000
+  xhci port 1   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 2   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 3   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 4   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci          8086:7f6e at 80:14.0 cmd 0006 pm D0 bar0 8000200000 64-bit
+  xhci caps     caplen 80 hci 0120 hcs1 1a000840 hcs2 14200054 hcs3 03e80000
+  xhci caps     hcc1 20007fc1 hcc2 000001fd dboff 3000 rtsoff 2000 (slots 64 intrs 8 ac64 1 csz 0)
+  xhci op       usbcmd 0000000d usbsts 00000000 config 00000040 ports 26
+  xhci ext      02@8000 02@8020 c0@8070 01@846c c6@84f4 c7@8500 c2@8600 0a@8700
+  xhci ext      c3@8740 d1@8800 ce@8900 c8@8cfc c9@8e10 ca@8e58 cc@90a0 cd@91b0 ... 3 more
+  xhci proto    at 8000 rev 02.00 name 20425355 ports 1-16 (16) psic 3 slot 0
+  xhci proto    at 8020 rev 03.20 name 20425355 ports 17-26 (10) psic 4 slot 0
+  xhci legacy   at 846c bios-owned 1 os-owned 0 usblegctlsts 00000000
+  xhci port 1   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 2   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 3   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 4   00000603 ccs 1 ped 1 pls 0 speed 1 pp 1 usb2
+  xhci port 5   00000e03 ccs 1 ped 1 pls 0 speed 3 pp 1 usb2
+  xhci port 6   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 7   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 8   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 9   000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 10  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 11  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 12  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 13  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 14  00000603 ccs 1 ped 1 pls 0 speed 1 pp 1 usb2
+  xhci port 15  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 16  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb2
+  xhci port 17  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 18  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 19  00001203 ccs 1 ped 1 pls 0 speed 4 pp 1 usb3
+  xhci port 20  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 21  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 22  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 23  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 24  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 25  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  xhci port 26  000002a0 ccs 0 ped 0 pls 5 speed 0 pp 1 usb3
+  serial io     8086:ad03 at 00:04.0 class 118000 cmd 0000 bar0 e833040000 64-bit
+  serial io     8086:ad0d at 00:0a.0 class 118000 cmd 0000 bar0 e833000000 64-bit
+  serial io     8086:ae23 at 00:1f.5 class 0c8000 cmd 0402 bar0 fe010000
+  serial io     8086:7f4c at 80:15.0 class 0c8000 cmd 0006 bar0 8000219000 64-bit
+  serial io     8086:7f7a at 80:19.0 class 0c8000 cmd 0006 bar0 8000217000 64-bit
+  serial io     8086:7f2a at 80:1e.2 class 0c8000 cmd 0006 bar0 8000215000 64-bit
+  smbus         8086:7f23 at 80:1f.4 class 0c0500 cmd 0003 bar0 8000214000 64-bit bar4 4000 io
+  serial io     8086:7f24 at 80:1f.5 class 0c8000 cmd 0400 bar0 b8200000
+  acpi scan     dsdt 567571 bytes, ssdt 29, hits 1 (hid-i2c 1 ps2k 0 ps2m 0), 8042 0
+  acpi hid      PNP0C50 str in DSDT +645cc device TPD0 at +64184
+    +645cc sha256 d73c188e288173af (16 bytes of the laptop's DSDT, not published)
+    +645dc sha256 be8c21efe6530a72 (16 bytes of the laptop's DSDT, not published)
+    +645ec sha256 eaeef3ee403159ff (16 bytes of the laptop's DSDT, not published)
+    +645fc sha256 2d8a16474e8e348c (16 bytes of the laptop's DSDT, not published)
+    +6460c sha256 2f0e6dff8f5fc0f7 (16 bytes of the laptop's DSDT, not published)
+    +6461c sha256 c617f65670523ebe (16 bytes of the laptop's DSDT, not published)
+    +6462c sha256 e4b7989dd1e4fdd4 (16 bytes of the laptop's DSDT, not published)
+    +6463c sha256 d55a439feff25656 (16 bytes of the laptop's DSDT, not published)
+    +6464c sha256 9a4b0af7d54dfb5a (16 bytes of the laptop's DSDT, not published)
+    +6465c sha256 0eda62b107b07426 (16 bytes of the laptop's DSDT, not published)
+    +6466c sha256 259b099cd3af749a (16 bytes of the laptop's DSDT, not published)
+    +6467c sha256 a4f249773279364a (16 bytes of the laptop's DSDT, not published)
+    +6468c sha256 cdfb7b6880554980 (16 bytes of the laptop's DSDT, not published)
+    +6469c sha256 dae730c9c632cae9 (16 bytes of the laptop's DSDT, not published)
+    +646ac sha256 b7dbbd52e4746517 (16 bytes of the laptop's DSDT, not published)
+    +646bc sha256 fdb4072b860d3b34 (16 bytes of the laptop's DSDT, not published)
+progress blocks, bottom left, groups of 5. Lit = passed:
+  1 left firmware  2 bus master + page tables  3 kernel entry  4 serial  5 nx
+  6 memory/heap     7 banner        8 filesystem     9 health  10 pci scan
+ 11 watchdog       12 smbios       13 nic           14 kstage  15 screen console
+ 16 /bin           17 machine      18 gdt+idt live  19 cr0/cr4  20 syscalls
+ 21 timer          22 input        23 network       24 desktop starting
+yellow row above it: parts of the step after the last green block (6, 21 or 23)
+  step 6: 1 crash-record carve  2 arena made user-accessible  3 arena set up
+          4 kernel heap set up  5 crash record read
+  step 21: 1 apic found  2 registers answer  3 tsc rate  4 lapic rate  5 armed
+           6 first tick  7 rate check  8 pit path taken (lit only then)
+  step 23: 1 VT-d step done
+a CPU fault paints 5 red hex lines top-left: vector, error, RIP, CR2, RSP

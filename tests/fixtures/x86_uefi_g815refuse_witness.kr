@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_g815refuse_witness.kr -- what --machine=g815 refuses, or answers as
+// the laptop does where q35 would answer otherwise. One letter from COM1,
+// `ok`, then:
+//   a  IA32_APIC_BASE written back to xAPIC mode: a #GP -- the laptop's
+//      x2APIC is locked ("xapic lock 1": XAPIC_DISABLE)
+//   b  an HPET comparator (timer 0's configuration, 0xFED00100): named stop
+//   c  a write to IA32_XAPIC_DISABLE_STATUS (0xBD), read-only: named stop
+//   d  the APIC timer put in TSC-deadline mode: named stop (not modelled)
+//   e  a write to the 8042's command port: named stop (the laptop has none)
+//   f  a read of 0x60: 0xff, nothing there -- printed `status=ff`
+//   g  a write to an xHCI (00:0d.0's USBCMD): named stop (a read-only snapshot)
+//   h  a read of the Wi-Fi's registers (81:00.0 BAR0): named stop (header only)
+//   i  a VT-d register outside VER/CAP/GSTS/PMEN (fc810000 + 0x10): named stop
+//   j  an ECAM write: named stop
+//   k  a configuration write other than COMMAND (80:14.0's BAR0): named stop
+//   l  a write to the graphics VT-d unit's GCMD: named stop
+//   m  80:14.0's id through ECAM -- printed `status=7f6e8086`
+//   n  GCMD.TE cleared on fc810000, GSTS read back -- printed `status=0`
+//   o  the Wi-Fi's COMMAND written 0x0002 and read back -- `status=2`
+//   p  the framebuffer's page-directory pointer aimed past the end of RAM,
+//      then a framebuffer store: a named stop (the cost model walks the
+//      guest's tables, and a table outside RAM is not read from the host)
+import "../guest/x86/uefi.kr"
+
+fn rd() -> uint64 {
+    while (inb(0x3FD) & 1) == 0 { }
+    return inb(0x3F8)
+}
+
+// ExitBootServices (GetMemoryMap for its key first): letter g reads an xHCI
+// after it.
+static u64[1] MSIZE
+static u64[1] MKEY
+static u64[1] DSIZE
+static u64[1] DVER
+static u8[16384] MAP
+fn ebs(uint64 image, uint64 st) {
+    uint64 bs = st_bs(st)
+    MSIZE[0] = 16384
+    uefi_call5(load64(bs + 56), MSIZE, MAP, MKEY, DSIZE, DVER)
+    uefi_call4(load64(bs + 232), image, MKEY[0], 0, 0)
+}
+
+@naked
+fn uefi_call7(uint64 f, uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6, uint64 a7) -> uint64 {
+    asm { "pop r10" }
+    asm { "pop r11" }
+    asm { "pop rax" }
+    asm { "push r10" }
+    asm { "push rax" }
+    asm { "push r11" }
+    asm { "push r9" }
+    asm { "mov r9, r8" }
+    asm { "mov r8, rcx" }
+    asm { "mov rcx, rsi" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "call rdi" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop r10" }
+    asm { "push rcx" }
+    asm { "push rcx" }
+    asm { "push r10" }
+    asm { "ret" }
+    return 0
+}
+static u8[16] UG
+static u64[1] UNH
+static u64[1] UHB
+static u64[1] UIF
+static u8[8] URQ
+static u32[1] UST
+// letter r: through the keyboard's EFI_USB_IO_PROTOCOL, a SET_IDLE (0x21,
+// 0x0A) -- the firmware's USB I/O answers GET_DESCRIPTOR only
+fn usb_set_idle(uint64 st) {
+    uint64 bs = st_bs(st)
+    store64(UG, 0x44CF0CD22B2F68D6)  store64(UG + 8, 0x755B1B0BA2BB8B8E)
+    uefi_call5(load64(bs + 312), 2, UG, 0, UNH, UHB)
+    uefi_call4(load64(bs + 152), load64(UHB[0]), UG, UIF, 0)
+    store8(URQ, 0x21)  store8(URQ + 1, 0x0A)  store16(URQ + 2, 0)  store16(URQ + 4, 0)  store16(URQ + 6, 0)
+    uefi_call7(load64(UIF[0]), UIF[0], URQ, 2, 1000, 0, 0, UST)
+}
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image, rdx -> st)
+    uint64 c = rd()
+    while c < 97 || c > 122 { c = rd() }
+    wrs("ok\n")
+    if c == 97 { wrmsr(0x1B, 0xFEE00900) }
+    if c == 98 { lineh("status", load64(0xFED00100)) }
+    if c == 99 { wrmsr(0xBD, 0) }
+    if c == 100 { wrmsr(0x832, 0x40020) }
+    if c == 101 { outb(0x64, 0xFE) }
+    if c == 102 { lineh("status", inb(0x60)) }
+    if c == 103 { ebs(image, st)  lineh("status", load32(0x8000200080)) }
+    if c == 104 { lineh("status", load32(0xB8100000)) }
+    if c == 105 { lineh("status", load32(0xFC810010)) }
+    if c == 106 { store32(0xC0000000 + (0x80 << 20) + (0x14 << 15), 0) }
+    if c == 107 { outl(0xCF8, 0x8080A010)  outl(0xCFC, 0xFFFFFFFF) }
+    if c == 108 { store32(0xFC800018, 0) }
+    if c == 109 { lineh("status", load32(0xC0000000 + (0x80 << 20) + (0x14 << 15))) }
+    if c == 110 { store32(0xFC810018, 0)  lineh("status", load32(0xFC81001C)) }
+    if c == 112 {
+        uint64 fb = 0xE400000000
+        uint64 cr3 = read_cr3() & 0xFFFFFFFFFF000
+        uint64 pml4e = cr3 + ((fb >> 39) & 511) * 8
+        store64(pml4e, 0x2000000000 | 3)
+        write_cr3(cr3)
+        store8(fb, 0)
+    }
+    if c == 113 { store32(0xE833060080, 0) }
+    if c == 114 { usb_set_idle(st) }
+    if c == 111 { outl(0xCF8, 0x80810004)  outw(0xCFC, 2)  outl(0xCF8, 0x80810004)  lineh("status", inl(0xCFC) & 0xFFFF) }
+    wrs("no stop\n")
+    asm { "cli" }
+    loop { asm { "hlt" } }
+    return 0
+}

@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tools/g815-dump/dump.kr -- a READ-ONLY UEFI application that records what
+// the user's ASUS ROG Strix G18 G815LW firmware hands a boot loader, so that
+// morgana-x86 --machine=g815 can replace its invented values
+// (docs/g815-provisional.md) with the laptop's own.
+//
+//   krc --asm-strict --arch=x86_64 --target=none --emit=uefi tools/g815-dump/dump.kr -o G815DUMP.EFI
+//
+// WHAT IT READS, and only this (the user's conditions, 2026-11-13):
+//   entry.txt      CR0, CR3, CR4, EFER and rsp as the firmware entered it
+//   cfg.txt        the EFI configuration table: each GUID and pointer
+//   rsdp.bin, xsdt.bin, acpi-SIG-N.bin
+//                  the RSDP, the XSDT, and the tables the kernel reads -- FACP,
+//                  APIC, HPET, DMAR, MCFG, every SSDT -- with the FADT's DSDT
+//                  and FACS; no other table (MSDM holds the Windows licence key)
+//   pci-BB-DD-F.bin
+//                  every present function's configuration space, 4 KiB,
+//                  through ECAM (MCFG's window): memory reads of configuration
+//                  space only -- never 0xCF8 (an I/O write), never a BAR
+//   mmap.bin, mmap.txt
+//                  GetMemoryMap: the raw descriptors, and one line each
+//   cpuid.txt      every CPUID leaf and the subleaves that have them
+//   msr.txt        only MSRs ApexRift's +diag boot already reads on the laptop:
+//                  APIC_BASE, PAT, EFER (entry.txt), MTRRCAP, DEF_TYPE and the
+//                  variable pairs (not the fixed ranges: the kernel never reads
+//                  them), ARCH_CAPABILITIES and XAPIC_DISABLE_STATUS -- each
+//                  only when CPUID enumerates it, as the kernel reads them
+//   apic.txt       the x2APIC registers the report's "apic regs" line reads --
+//                  id, version, SVR, the LVTs, initial and current count,
+//                  divide -- and the ESR (the hold reads it); no TPR or LDR
+//   gop.txt        GOP's current mode and every mode QueryMode lists
+//   XHCI8014.BIN, xhci8014.txt
+//                  the PCH xHCI's (8086:7f6e at 80:14.0) capability registers
+//                  (0 to CAPLENGTH) and every extended capability to its next
+//                  pointer -- the Supported Protocols with their PSI dwords,
+//                  USB Legacy Support's two dwords, the vendor capabilities --
+//                  READS ONLY, through xhci_cap_read, which refuses any offset
+//                  outside those extents: no operational, runtime or doorbell
+//                  register. The user's one exception to "never behind a BAR"
+//                  (2026-11-13). (offset, value) dword pairs, and one line each.
+//   HIDRD0.BIN, HIDRD1.BIN, usb.txt
+//                  the laptop keyboard's (0b05:19b6) two HID report
+//                  descriptors, through EFI_USB_IO_PROTOCOL: the standard and
+//                  class GET_DESCRIPTOR requests only (bmRequestType 0x80 or
+//                  0x81, bRequest 6), through usb_getdesc, which refuses any
+//                  other; the device and interface descriptors the firmware
+//                  already holds. Never a port reset, a SET request, a
+//                  transfer to an endpoint other than EP0.
+//
+// WHAT IT NEVER DOES: write an I/O port, write an MSR, call SetVariable (or any
+// Runtime Service), read behind a BAR (but 80:14.0's capability space, above),
+// touch a network device, send a USB request that is not GET_DESCRIPTOR, or call
+// ExitBootServices. Its only writes are its own files in \G815DUMP\ on the
+// volume it was loaded from, through the firmware's SimpleFileSystem. It says
+// what it is doing through ConOut (the laptop has no legacy COM1: a write to
+// 0x3F8 would be a write to an empty port) and returns to the firmware.
+//
+// scripts/g815-dump-check.sh holds the source to that list (no out, no wrmsr,
+// no Runtime Services) and test.sh runs it under --machine=g815, where any
+// access behind a BAR is a named stop.
+import "../../tests/guest/x86/uefi.kr"
+
+static uint64 ST = 0
+static uint64 BS = 0
+static u8[16] GUID
+static u64[1] IFACE
+static u64[1] DIRH
+static u64[1] ROOT
+static u64[1] FH
+static u64[1] LEN
+static u16[64] NAME16
+static u8[64] NAME8
+static u8[128] PATH8
+static u16[128] MSG16
+static u8[524288] TXT
+static uint64 TP = 0
+static u8[4096] BIN
+static u8[262144] MAP
+static u64[1] MSIZE
+static u64[1] MKEY
+static u64[1] DSIZE
+static u64[1] DVER
+static u64[1] QSIZE
+static u64[1] QINFO
+static uint64 NFILES = 0
+
+// --- text, built in TXT -----------------------------------------------------------
+fn tc(uint64 c) { if TP < 524288 { store8(TXT + TP, c)  TP = TP + 1 } }
+fn ts(uint64 s) { uint64 i = 0  while load8(s + i) != 0 { tc(load8(s + i))  i = i + 1 } }
+fn tx(uint64 v) {
+    uint64 sh = 60
+    uint64 on = 0
+    while 1 == 1 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 || sh == 0 { on = 1 }
+        if on != 0 { if d < 10 { tc(48 + d) } else { tc(87 + d) } }
+        if sh == 0 { return }
+        sh = sh - 4
+    }
+}
+fn tx2(uint64 v) { uint64 h = (v >> 4) & 15  uint64 l = v & 15  if h < 10 { tc(48 + h) } else { tc(87 + h) }  if l < 10 { tc(48 + l) } else { tc(87 + l) } }
+fn td(uint64 v) {
+    if v >= 10 { td(v / 10) }
+    tc(48 + v % 10)
+}
+fn tn() { tc(10) }
+
+// --- ConOut ------------------------------------------------------------------------
+fn say(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 && i < 120 { store16(MSG16 + i * 2, load8(s + i))  i = i + 1 }
+    store16(MSG16 + i * 2, 13)  store16(MSG16 + i * 2 + 2, 10)  store16(MSG16 + i * 2 + 4, 0)
+    uint64 co = st_conout(ST)
+    uefi_call4(load64(co + 8), co, MSG16, 0, 0)
+}
+
+// --- files in \G815DUMP\ --------------------------------------------------------------
+fn name16(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { store16(NAME16 + i * 2, load8(s + i))  i = i + 1 }
+    store16(NAME16 + i * 2, 0)
+}
+// Write len bytes at p to \G815DUMP\<name> (a file already there is deleted
+// first, so a shorter dump leaves no stale tail). 1 when written. The path is
+// absolute, opened from the volume's root: if \G815DUMP were a FILE, the open
+// fails rather than landing the dump in the root.
+fn save(uint64 name, uint64 p, uint64 len) -> uint64 {
+    uint64 k = 0
+    uint64 pre = "\\G815DUMP\\"
+    while load8(pre + k) != 0 { store8(PATH8 + k, load8(pre + k))  k = k + 1 }
+    uint64 i = 0
+    while load8(name + i) != 0 && k < 63 { store8(PATH8 + k, load8(name + i))  k = k + 1  i = i + 1 }
+    store8(PATH8 + k, 0)
+    name16(PATH8)
+    uint64 dh = ROOT[0]
+    if uefi_call5(load64(dh + 8), dh, FH, NAME16, 3, 0) == 0 { uefi_call4(load64(FH[0] + 24), FH[0], 0, 0, 0) }
+    if uefi_call5(load64(dh + 8), dh, FH, NAME16, 0x8000000000000003, 0) != 0 { say("G815DUMP: a file would not open")  return 0 }
+    LEN[0] = len
+    uint64 s = uefi_call4(load64(FH[0] + 40), FH[0], LEN, p, 0)
+    uefi_call4(load64(FH[0] + 16), FH[0], 0, 0, 0)
+    if s != 0 || LEN[0] != len { say("G815DUMP: a file was not written whole")  return 0 }
+    NFILES = NFILES + 1
+    return 1
+}
+fn save_txt(uint64 name) -> uint64 { uint64 r = save(name, TXT, TP)  TP = 0  return r }
+// a name with a number: prefix, 2-digit hex fields, suffix
+fn nm(uint64 pre, uint64 a, uint64 b, uint64 c, uint64 suf) -> uint64 {
+    uint64 k = 0
+    uint64 i = 0
+    while load8(pre + i) != 0 { store8(NAME8 + k, load8(pre + i))  k = k + 1  i = i + 1 }
+    uint64 hx = "0123456789abcdef"
+    store8(NAME8 + k, load8(hx + ((a >> 4) & 15)))  store8(NAME8 + k + 1, load8(hx + (a & 15)))  store8(NAME8 + k + 2, 45)
+    store8(NAME8 + k + 3, load8(hx + ((b >> 4) & 15)))  store8(NAME8 + k + 4, load8(hx + (b & 15)))  store8(NAME8 + k + 5, 45)
+    store8(NAME8 + k + 6, load8(hx + (c & 15)))
+    k = k + 7
+    i = 0
+    while load8(suf + i) != 0 { store8(NAME8 + k, load8(suf + i))  k = k + 1  i = i + 1 }
+    store8(NAME8 + k, 0)
+    return NAME8
+}
+fn nm_acpi(uint64 sig, uint64 n) -> uint64 {
+    uint64 pre = "acpi-"
+    uint64 k = 0
+    while k < 5 { store8(NAME8 + k, load8(pre + k))  k = k + 1 }
+    uint64 i = 0
+    while i < 4 { store8(NAME8 + k, (sig >> (i * 8)) & 0xFF)  k = k + 1  i = i + 1 }
+    store8(NAME8 + k, 45)  k = k + 1
+    if n >= 10 { store8(NAME8 + k, 48 + n / 10)  k = k + 1 }
+    store8(NAME8 + k, 48 + n % 10)  k = k + 1
+    uint64 suf = ".bin"
+    i = 0
+    while i < 4 { store8(NAME8 + k, load8(suf + i))  k = k + 1  i = i + 1 }
+    store8(NAME8 + k, 0)
+    return NAME8
+}
+
+fn cpuid4(uint64 leaf, uint64 sub, uint64 which) -> uint64 {
+    uint64 a = 0
+    uint64 b = 0
+    uint64 c = 0
+    uint64 d = 0
+    asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d)
+    if which == 0 { return a & 0xFFFFFFFF }
+    if which == 1 { return b & 0xFFFFFFFF }
+    if which == 2 { return c & 0xFFFFFFFF }
+    return d & 0xFFFFFFFF
+}
+fn cpuid_line(uint64 leaf, uint64 sub) {
+    ts("cpuid ")  tx(leaf)  tc(46)  td(sub)  tc(61)
+    tx(cpuid4(leaf, sub, 0))  tc(32)  tx(cpuid4(leaf, sub, 1))  tc(32)
+    tx(cpuid4(leaf, sub, 2))  tc(32)  tx(cpuid4(leaf, sub, 3))  tn()
+}
+fn msr_line(uint64 msr) { ts("msr ")  tx(msr)  tc(61)  tx(rdmsr(msr))  tn() }
+
+// --- 80:14.0's capability space: reads only, within the capabilities' extents ----
+static uint64 XBAR = 0
+static uint64 XCAPLEN = 0                     // CAPLENGTH, and the first offset no operational, runtime or
+static uint64 XFLOOR = 0                      // doorbell register reaches: nothing in between is ever read
+static u64[80] XLO                            // the allowed extents [XLO, XHI)
+static u64[80] XHI
+static uint64 XN = 0
+static u8[65536] XPAIRS
+static uint64 XP = 0
+fn cap_allow(uint64 lo, uint64 hi) { if XN < 80 { XLO[XN] = lo  XHI[XN] = hi  XN = XN + 1 } }
+fn cap_ok(uint64 off) -> uint64 {
+    uint64 i = 0
+    while i < XN { if off >= XLO[i] && off + 4 <= XHI[i] { return 1 }  i = i + 1 }
+    return 0
+}
+// THE ONLY READ BEHIND A BAR: a dword of 80:14.0's capability space, inside an
+// extent cap_allow has opened; anything else is not read (all ones returned).
+fn xhci_cap_read(uint64 off) -> uint64 {
+    if cap_ok(off) == 0 { return 0xFFFFFFFFFFFFFFFF }
+    if off >= XCAPLEN && off < XFLOOR { return 0xFFFFFFFFFFFFFFFF }
+    if (off & 3) != 0 || off >= 0x10000 { return 0xFFFFFFFFFFFFFFFF }
+    uint64 v = load32(XBAR + off) & 0xFFFFFFFF
+    if XP + 8 <= 65536 { store32(XPAIRS + XP, off)  store32(XPAIRS + XP + 4, v)  XP = XP + 8 }
+    ts("xhci ")  tx(off)  tc(32)  tx(v)  tn()
+    return v
+}
+fn xhci_dump(uint64 ecam) {
+    uint64 cfg = ecam + (0x80 << 20) + (0x14 << 15)
+    if (load32(cfg) & 0xFFFFFFFF) != 0x7F6E8086 { say("G815DUMP: no 8086:7f6e at 80:14.0; its capability space not read")  return }
+    XBAR = (load32(cfg + 0x10) & 0xFFFFFFF0) | ((load32(cfg + 0x14) & 0xFFFFFFFF) << 32)
+    if XBAR == 0 || (load16(cfg + 4) & 2) == 0 { say("G815DUMP: 80:14.0's BAR0 is not decoded; its capability space not read")  return }
+    cap_allow(0, 4)
+    uint64 caplen = xhci_cap_read(0) & 0xFF
+    cap_allow(4, caplen)
+    uint64 o = 4
+    while o < caplen { xhci_cap_read(o)  o = o + 4 }
+    // THE FLOOR, whatever an extended capability's pointers say: above the
+    // operational registers and their port sets (CAPLENGTH + 0x400 + 0x10 a
+    // port), the runtime registers (RTSOFF + 0x20 + 0x20 an interrupter) and
+    // the doorbells (DBOFF + 4 a slot, 256) -- no extent below it is read
+    uint64 hcs1 = xhci_cap_read(4)
+    uint64 fl = caplen + 0x400 + 0x10 * ((hcs1 >> 24) & 0xFF)
+    uint64 rt = (xhci_cap_read(0x18) & 0xFFFFFFE0) + 0x20 + 0x20 * ((hcs1 >> 8) & 0x7FF)
+    uint64 db = (xhci_cap_read(0x14) & 0xFFFFFFFC) + 4 * 256
+    if rt > fl { fl = rt }
+    if db > fl { fl = db }
+    XCAPLEN = caplen
+    XFLOOR = fl
+    uint64 off = ((xhci_cap_read(0x10) >> 16) & 0xFFFF) * 4
+    uint64 guard = 0
+    while off != 0 && off < 0x10000 && guard < 64 {
+        cap_allow(off, off + 4)
+        uint64 h = xhci_cap_read(off)
+        uint64 nx = (h >> 8) & 0xFF
+        uint64 len = 4
+        if nx != 0 { len = nx * 4 }
+        else {
+            if (h & 0xFF) == 2 { cap_allow(off + 8, off + 12)  len = 16 + 4 * ((xhci_cap_read(off + 8) >> 28) & 15) }
+            if (h & 0xFF) == 1 { len = 8 }
+        }
+        cap_allow(off, off + len)
+        o = off + 4
+        while o < off + len { xhci_cap_read(o)  o = o + 4 }
+        if nx == 0 { off = 0 } else { off = off + nx * 4 }
+        guard = guard + 1
+    }
+    save("XHCI8014.BIN", XPAIRS, XP)
+    save_txt("xhci8014.txt")
+}
+
+// --- the keyboard's HID report descriptors, through EFI_USB_IO_PROTOCOL -------------
+// UsbControlTransfer has seven arguments; the assembler has no [rsp+N] operand,
+// so the two above the registers are moved with pops and pushes: on entry
+// [rsp] is the return address, [rsp+8] a6, [rsp+16] a7 (System V). The return
+// address waits in the slot above the call's arguments, where the callee does
+// not write; the caller gets its stack back as it left it.
+@naked
+fn uefi_call7(uint64 f, uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5, uint64 a6, uint64 a7) -> uint64 {
+    asm { "pop r10" }
+    asm { "pop r11" }
+    asm { "pop rax" }
+    asm { "push r10" }
+    asm { "push rax" }
+    asm { "push r11" }
+    asm { "push r9" }
+    asm { "mov r9, r8" }
+    asm { "mov r8, rcx" }
+    asm { "mov rcx, rsi" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "call rdi" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop r10" }
+    asm { "push rcx" }
+    asm { "push rcx" }
+    asm { "push r10" }
+    asm { "ret" }
+    return 0
+}
+static u8[8] UREQ
+static u32[1] USTAT
+static u64[1] NH
+static u64[1] HBUF
+static u8[32] UDD
+static u8[16] UID
+static u8[4096] UBUF
+// THE ONLY USB REQUEST: GET_DESCRIPTOR (bRequest 6), standard (0x80) or class
+// (0x81), device to host, on EP0 -- anything else is refused here. Returns the
+// UsbControlTransfer status (0 is EFI_SUCCESS).
+fn usb_getdesc(uint64 io, uint64 rt, uint64 val, uint64 idx, uint64 buf, uint64 len) -> uint64 {
+    if rt != 0x80 && rt != 0x81 { return 0x8000000000000002 }
+    store8(UREQ, rt)  store8(UREQ + 1, 6)  store16(UREQ + 2, val)  store16(UREQ + 4, idx)  store16(UREQ + 6, len)
+    USTAT[0] = 0
+    return uefi_call7(load64(io), io, UREQ, 0, 1000, buf, len, USTAT)        // EfiUsbDataIn, 1 s
+}
+fn hid_dump() {
+    store64(GUID, 0x44CF0CD22B2F68D6)  store64(GUID + 8, 0x755B1B0BA2BB8B8E)          // EFI_USB_IO_PROTOCOL
+    if uefi_call5(load64(BS + 312), 2, GUID, 0, NH, HBUF) != 0 { say("G815DUMP: no USB I/O handles; the HID report descriptors not read")  return }
+    uint64 i = 0
+    while i < NH[0] {
+        uint64 h = load64(HBUF[0] + i * 8)
+        if uefi_call4(load64(BS + 152), h, GUID, IFACE, 0) == 0 {
+            uint64 io = IFACE[0]
+            if uefi_call4(load64(io + 48), io, UDD, 0, 0) == 0 && load16(UDD + 8) == 0x0B05 && load16(UDD + 10) == 0x19B6 {
+                if uefi_call4(load64(io + 64), io, UID, 0, 0) == 0 {
+                    uint64 ifn = load8(UID + 2)
+                    ts("usb 0b05:19b6 interface ")  td(ifn)
+                    // its HID descriptor's report length, from the configuration
+                    uint64 rl = 0
+                    if usb_getdesc(io, 0x80, 0x0200, 0, UBUF, 255) == 0 {
+                        uint64 o = 0
+                        uint64 here = 0
+                        uint64 tot = load16(UBUF + 2)
+                        if tot > 255 { tot = 255 }
+                        while o + 2 <= tot && load8(UBUF + o) != 0 {
+                            uint64 ty = load8(UBUF + o + 1)
+                            if ty == 4 { here = 0  if load8(UBUF + o + 2) == ifn { here = 1 } }
+                            if ty == 0x21 && here != 0 && rl == 0 { rl = load16(UBUF + o + 7) }
+                            o = o + load8(UBUF + o)
+                        }
+                    }
+                    ts(" report length ")  td(rl)
+                    if rl != 0 && rl <= 4096 && usb_getdesc(io, 0x81, 0x2200, ifn, UBUF, rl) == 0 {
+                        if ifn == 0 { save("HIDRD0.BIN", UBUF, rl) }
+                        if ifn == 1 { save("HIDRD1.BIN", UBUF, rl) }
+                        ts(" read")
+                    } else { ts(" not read") }
+                    tn()
+                }
+            }
+        }
+        i = i + 1
+    }
+    save_txt("usb.txt")
+}
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 rsp = 0
+    asm { "mov rax, rsp" } out(rax -> rsp)
+    ST = st
+    BS = st_bs(st)
+    say("G815DUMP: a read-only record of this machine, written to \\G815DUMP\\ on this stick")
+
+    // the volume this was loaded from, and \G815DUMP\ on it
+    uint64 hp = load64(BS + 152)
+    store64(GUID, 0x11D295625B1B31A1)  store64(GUID + 8, 0x3B7269C9A0003F8E)          // LoadedImage
+    if uefi_call4(hp, image, GUID, IFACE, 0) != 0 { say("G815DUMP: no LoadedImage; nothing written")  return 0 }
+    uint64 devh = load64(IFACE[0] + 24)
+    store64(GUID, 0x11D26459964E5B22)  store64(GUID + 8, 0x3B7269C9A000398E)          // SimpleFileSystem
+    if uefi_call4(hp, devh, GUID, IFACE, 0) != 0 { say("G815DUMP: no file system on this volume; nothing written")  return 0 }
+    if uefi_call4(load64(IFACE[0] + 8), IFACE[0], ROOT, 0, 0) != 0 || ROOT[0] == 0 { say("G815DUMP: the volume would not open; nothing written")  return 0 }
+    name16("\\G815DUMP")
+    if uefi_call5(load64(ROOT[0] + 8), ROOT[0], DIRH, NAME16, 1, 0) != 0 {
+        if uefi_call5(load64(ROOT[0] + 8), ROOT[0], DIRH, NAME16, 0x8000000000000003, 0x10) != 0 {
+            say("G815DUMP: \\G815DUMP could not be made; nothing written")
+            return 0
+        }
+    }
+
+    // entry state
+    ts("cr0=")  tx(read_cr0())  tn()
+    ts("cr3=")  tx(read_cr3())  tn()
+    ts("cr4=")  tx(read_cr4())  tn()
+    ts("efer=")  tx(rdmsr(0xC0000080))  tn()
+    ts("rsp=")  tx(rsp)  tn()
+    ts("st=")  tx(st)  tn()
+    save_txt("entry.txt")
+
+    // the configuration table
+    uint64 n = st_ncfg(st)
+    uint64 t = st_cfg(st)
+    uint64 i = 0
+    while i < n {
+        uint64 j = 0
+        while j < 16 { tx2(load8(t + i * 24 + j))  j = j + 1 }
+        tc(32)  tx(load64(t + i * 24 + 16))  tn()
+        i = i + 1
+    }
+    save_txt("cfg.txt")
+
+    // ACPI: the RSDP, the XSDT, the tables the kernel reads
+    uint64 ecam = 0
+    uint64 bus0 = 0
+    uint64 bus1 = 0
+    uint64 rsdp = cfg_find(st, GUID_ACPI20_LO, GUID_ACPI20_HI)
+    if rsdp != 0 {
+        save("rsdp.bin", rsdp, 36)
+        uint64 xsdt = load64(rsdp + 24)
+        uint64 xl = load32(xsdt + 4)
+        save("xsdt.bin", xsdt, xl)
+        uint64 nssdt = 0
+        uint64 e = 36
+        while e + 8 <= xl {
+            uint64 tb = load64(xsdt + e)
+            uint64 sig = load32(tb)
+            uint64 len = load32(tb + 4)
+            uint64 keep = 0
+            if sig == 0x50434146 || sig == 0x43495041 || sig == 0x54455048 || sig == 0x52414D44 || sig == 0x4746434D { keep = 1 }   // FACP APIC HPET DMAR MCFG
+            if sig == 0x54445353 { save(nm_acpi(sig, nssdt), tb, len)  nssdt = nssdt + 1 }                                        // SSDT
+            if keep != 0 { save(nm_acpi(sig, 0), tb, len) }
+            if sig == 0x50434146 {
+                uint64 dsdt = load64(tb + 140)
+                if dsdt == 0 { dsdt = load32(tb + 40) }
+                if dsdt != 0 { save(nm_acpi(0x54445344, 0), dsdt, load32(dsdt + 4)) }
+                uint64 facs = load64(tb + 132)
+                if facs == 0 { facs = load32(tb + 36) }
+                if facs != 0 { save(nm_acpi(0x53434146, 0), facs, load32(facs + 4)) }
+            }
+            if sig == 0x4746434D && len >= 60 {
+                ecam = load64(tb + 44)
+                bus0 = load8(tb + 54)
+                bus1 = load8(tb + 55)
+            }
+            e = e + 8
+        }
+    }
+
+    // the memory map
+    MSIZE[0] = 262144
+    if uefi_call5(load64(BS + 56), MSIZE, MAP, MKEY, DSIZE, DVER) == 0 {
+        save("mmap.bin", MAP, MSIZE[0])
+        ts("desc_size ")  td(DSIZE[0])  ts(" version ")  td(DVER[0])  ts(" entries ")  td(MSIZE[0] / DSIZE[0])  tn()
+        uint64 m = 0
+        while m + DSIZE[0] <= MSIZE[0] {
+            uint64 q = MAP + m
+            td(load32(q))  tc(32)  tx(load64(q + 8))  tc(32)  tx(load64(q + 24))  tc(32)  tx(load64(q + 32))  tn()
+            m = m + DSIZE[0]
+        }
+        save_txt("mmap.txt")
+    } else { say("G815DUMP: GetMemoryMap failed; no map written") }
+
+    // CPUID
+    uint64 max = cpuid4(0, 0, 0)
+    uint64 l = 0
+    while l <= max {
+        if l == 4 || l == 7 || l == 0xB || l == 0xD || l == 0xF || l == 0x10 || l == 0x12 || l == 0x14 || l == 0x17 || l == 0x18 || l == 0x1A || l == 0x1B || l == 0x1D || l == 0x1F || l == 0x20 || l == 0x23 {
+            uint64 sb = 0
+            while sb < 8 { cpuid_line(l, sb)  sb = sb + 1 }
+        } else { cpuid_line(l, 0) }
+        l = l + 1
+    }
+    uint64 emax = cpuid4(0x80000000, 0, 0)
+    l = 0x80000000
+    while l <= emax && l < 0x80000040 { cpuid_line(l, 0)  l = l + 1 }
+    save_txt("cpuid.txt")
+
+    // the MSRs the reports show, each only where CPUID enumerates it
+    uint64 edx1 = cpuid4(1, 0, 3)
+    uint64 edx7 = cpuid4(7, 0, 3)
+    msr_line(0x1B)
+    if ((edx1 >> 16) & 1) != 0 { msr_line(0x277) }
+    if ((edx1 >> 12) & 1) != 0 {
+        uint64 cap = rdmsr(0xFE)
+        msr_line(0xFE)
+        msr_line(0x2FF)
+        uint64 vc = cap & 0xFF
+        if vc > 40 { vc = 40 }
+        uint64 v = 0
+        while v < vc { msr_line(0x200 + v * 2)  msr_line(0x201 + v * 2)  v = v + 1 }
+    }
+    if ((edx7 >> 29) & 1) != 0 {
+        uint64 ac = rdmsr(0x10A)
+        msr_line(0x10A)
+        if ((ac >> 21) & 1) != 0 { msr_line(0xBD) }
+    }
+    save_txt("msr.txt")
+
+    // the x2APIC's registers, read only
+    if ((rdmsr(0x1B) >> 10) & 1) != 0 {
+        uint64 ver = rdmsr(0x803)
+        msr_line(0x802)  msr_line(0x803)  msr_line(0x80F)
+        if ((ver >> 16) & 0xFF) >= 6 { msr_line(0x82F) }
+        uint64 r = 0x832
+        while r <= 0x839 { msr_line(r)  r = r + 1 }
+        msr_line(0x83E)
+        msr_line(0x828)
+        save_txt("apic.txt")
+    }
+
+    // GOP
+    store64(GUID, 0x4A3823DC9042A9DE)  store64(GUID + 8, 0x6A5180D0DE7AFB96)
+    if uefi_call4(load64(BS + 320), GUID, 0, IFACE, 0) == 0 {
+        uint64 gop = IFACE[0]
+        uint64 mode = load64(gop + 24)
+        ts("maxmode ")  td(load32(mode))  ts(" mode ")  td(load32(mode + 4))
+        ts(" fb ")  tx(load64(mode + 24))  ts(" size ")  tx(load64(mode + 32))  tn()
+        uint64 mm = 0
+        while mm < load32(mode) && mm < 256 {
+            if uefi_call4(load64(gop), gop, mm, QSIZE, QINFO) == 0 {
+                uint64 inf = QINFO[0]
+                ts("mode ")  td(mm)  tc(32)  td(load32(inf + 4))  tc(120)  td(load32(inf + 8))
+                ts(" format ")  td(load32(inf + 12))  ts(" ppsl ")  td(load32(inf + 32))
+                ts(" masks ")  tx(load32(inf + 16))  tc(32)  tx(load32(inf + 20))  tc(32)  tx(load32(inf + 24))  tc(32)  tx(load32(inf + 28))  tn()
+            }
+            mm = mm + 1
+        }
+        save_txt("gop.txt")
+    }
+
+    // the keyboard's HID report descriptors
+    hid_dump()
+
+    // PCI, through ECAM only (configuration space; no I/O writes, no BARs) --
+    // LAST: the widest sweep, through a mapping UEFI does not promise, so a
+    // fault in it cannot take the files written above with it
+    if ecam != 0 {
+        uint64 b = bus0
+        while b <= bus1 {
+            uint64 d = 0
+            while d < 32 {
+                uint64 f = 0
+                uint64 nf = 1
+                while f < nf {
+                    uint64 cfg = ecam + (b << 20) + (d << 15) + (f << 12)
+                    uint64 id = load32(cfg)
+                    if (id & 0xFFFF) != 0xFFFF {
+                        if f == 0 { if ((load32(cfg + 0x0C) >> 23) & 1) != 0 { nf = 8 } }
+                        uint64 k = 0
+                        while k < 4096 { store32(BIN + k, load32(cfg + k))  k = k + 4 }
+                        save(nm("pci-", b, d, f, ".bin"), BIN, 4096)
+                    }
+                    f = f + 1
+                }
+                d = d + 1
+            }
+            b = b + 1
+        }
+    } else { say("G815DUMP: no MCFG, so no ECAM: PCI not read (0xCF8 would be an I/O write)") }
+
+    // 80:14.0's capability space, LAST of all: the one read behind a BAR, so a
+    // fault in it cannot take the configuration dumps with it
+    if ecam != 0 { xhci_dump(ecam) }
+
+    uefi_call4(load64(DIRH[0] + 16), DIRH[0], 0, 0, 0)
+    say("G815DUMP: done -- every file is in \\G815DUMP\\; nothing else was written")
+    uefi_call4(load64(BS + 248), 3000000, 0, 0, 0)
+    return 0
+}

@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_exc_svc.kr -- an SVC from EL0, with every mask clear: the handler must
+// run with D, A, I and F all set (DAIF 0x3c0), at EL1, on SP_EL1. See
+// tests/guest/arm64/a64_exc_probe.kr. Compared with QEMU.
+import "../guest/arm64/a64_exc_probe.kr"
+
+fn a64_fault_after_report() { probe_report()  while 1 { } }
+
+fn main() {
+    puts("=== a64 exception entry: SVC from EL0 ===")  nl()
+    a64_vectors_init()
+    probe_stack_fill()
+    uint64 entry = probe_el0_code(0xD4000541)          // svc #0x2A
+    probe_el0_enter(entry, probe_stack_top())
+    puts("eret returned")  nl()
+    while 1 { }
+}

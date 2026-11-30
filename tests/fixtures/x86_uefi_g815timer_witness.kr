@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_g815timer_witness.kr -- the laptop's clocks as --machine=g815
+// hands them to a UEFI application, against tests/fixtures/g815/timer-expect.txt:
+//
+//   the local APIC as the firmware left it (boot 5's "apic regs" line): the
+//     version, SVR, every LVT (CMCI too: version 0x1060015 has seven), the
+//     timer's initial count and divide, read through the x2APIC MSRs;
+//   the ESR: 0x40 (illegal vector) latched by the first write -- the
+//     firmware's LVT timer is on vector 5;
+//   each clock's count across one firmware Stall(10000), coarse enough that the
+//     few instructions between the reads cannot move it: the TSC (3.072 GHz),
+//     the APIC timer (38.4 MHz / 2), the PM timer at 0x1808 (3.579545 MHz)
+//     and the HPET (18.874 MHz: 1.7 % under its 19.2 MHz label, boot 5's
+//     "hpet says");
+//   the PIT: channel 0 programmed for a 1 ms rate, 5 ms of Stall, and IRQ0
+//     never pending in the 8259's IRR -- it counts (two latched reads differ)
+//     but never reaches IRQ0 (as measured on the laptop).
+//
+// It ends halted with interrupts off (morgana-x86's orderly end).
+
+import "../guest/x86/uefi.kr"
+
+fn main() -> uint64 {
+    uint64 st = 0
+    asm { "nop" } out(rdx -> st)
+    uint64 stall = load64(st_bs(st) + 248)
+    wrs("---\n")
+    lineh("ver", rdmsr(0x803))
+    lineh("svr", rdmsr(0x80F))
+    lineh("lvt_timer", rdmsr(0x832))
+    lineh("lvt_thermal", rdmsr(0x833))
+    lineh("lvt_pmc", rdmsr(0x834))
+    lineh("lint0", rdmsr(0x835))
+    lineh("lint1", rdmsr(0x836))
+    lineh("lvt_err", rdmsr(0x837))
+    lineh("lvt_cmci", rdmsr(0x82F))
+    lineh("init", rdmsr(0x838))
+    lineh("div", rdmsr(0x83E))
+    lineh("esr_before_write", rdmsr(0x828))
+    wrmsr(0x828, 0)
+    lineh("esr", rdmsr(0x828))
+
+    uint64 t0 = rdtsc()
+    uint64 a0 = rdmsr(0x839)
+    uint64 p0 = inl(0x1808) & 0xFFFFFF
+    uint64 h0 = load64(0xFED000F0)
+    uefi_call4(stall, 10000, 0, 0, 0)
+    uint64 t1 = rdtsc()
+    uint64 a1 = rdmsr(0x839)
+    uint64 p1 = inl(0x1808) & 0xFFFFFF
+    uint64 h1 = load64(0xFED000F0)
+    line("tsc_khz", (t1 - t0) / 10000)
+    line("apic_10khz", (a0 - a1) / 100)
+    line("pm_10khz", ((p1 - p0) & 0xFFFFFF) / 100)
+    line("hpet_10khz", (h1 - h0) / 100)
+    lineh("hpet_gcap", load64(0xFED00000))
+    lineh("hpet_conf", load64(0xFED00010))
+
+    // the PIT: channel 0, mode 2, 1193 (1 ms); the 8259's IRR after 5 ms
+    outb(0x43, 0x34)
+    outb(0x40, 1193 & 0xFF)
+    outb(0x40, 1193 >> 8)
+    outb(0x43, 0x00)
+    uint64 c0 = inb(0x40) | (inb(0x40) << 8)
+    uefi_call4(stall, 5000, 0, 0, 0)
+    outb(0x43, 0x00)
+    uint64 c1 = inb(0x40) | (inb(0x40) << 8)
+    line("pit_counts", c0 != c1)
+    outb(0x20, 0x0A)
+    line("irq0_pending", inb(0x20) & 1)
+    wrs("done\n")
+    asm { "cli" }
+    loop { asm { "hlt" } }
+    return 0
+}

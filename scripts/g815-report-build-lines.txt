@@ -1,0 +1,14 @@
+# The lines of REPORT.TXT that depend on the build itself, which a NEWER kernel
+# than the boot-5 kernel may print differently from boot 5 -- passed after
+# `--may` (scripts/report-diff.py), so an entry that forgives nothing is fine.
+# Only for MORGANA_G815_NEW's row; the boot-5 kernel's own row compares these strictly.
+# Lines whose label carries an address that moves with the image (the image's
+# own memory-map entry) are not "printed by both" and drop out of --common.
+measured	^ApexRift boot diagnostics, build (?P<date>\d{6}-\d{4})-(?P<label>[0-9a-z]+)\+diag$	the build stamp: the date and label of the build (the +diag suffix is compared)
+measured	^  kernel code   0x(?P<a>[0-9a-f]+)$	where uefi_diag_report sits: the image layout moves it
+measured	^  stack         0x(?P<a>[0-9a-f]+)$	the report function's rsp: the kernel's own frames above it
+measured	^  /bin from ESP krc (?P<k>\d+)  kr (?P<r>\d+)  kernel.img (?P<i>\d+)$	the sizes of what this build put on the ESP
+measured	^  memory map    (?P<n>\d+) entries, usable (?P<u>\d+) MiB, highest 0x0000001080000000$	a larger image below the same end splits or shrinks a conventional run
+measured	^    type 7 at 0x0000000042f96000 pages 0x(?P<p>[0-9a-f]+)$	the conventional run below the image: a larger image ends lower and takes from it
+line	^    type 1 at 0x0000000047606000 pages 0x000000000000020f  <- kernel code$	the image's own memory-map entry: a newer image is a different size, placed below the same end
+line	^  step 23: 1 VT-d step done$	the progress legend: a newer kernel lights more parts of step 23 (D0's network bring-up) and lists them

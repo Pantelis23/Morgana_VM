@@ -1,0 +1,43 @@
+# Pinned KernRift toolchain for Morgana_VM. One value per line, KEY=VALUE.
+#
+# Morgana's two machines (src/morgana-x86.kr, src/morgana-a64.kr) and every
+# guest fixture in tests/ are written in KernRift, so the compiler is a build
+# input, not an ambient tool. The pin is a COMMIT, not a release tag, for the
+# same reason ApexRift gives in its own ci/KERNRIFT_PIN: the fixes this tree
+# relies on (the inline assembler's `int 0xNN`, `sysret`, the GS forms, the
+# static-table cap, the arm64 fn_addr range) landed long after the newest
+# release, and the emulators model exactly those instructions.
+#
+# MOVED 2026-11-13 from d8f2a56 (the commit ApexRift pinned when Morgana was
+# split out, 2026-10-26) to f1523924, the merge carrying two fixes Morgana's
+# witnesses found: an unused load is no longer deleted (#199 -- an MMIO read
+# done for its side effect used to vanish) and an inline-asm out() no longer
+# lands in a register an in() variable still lives in (#214). ApexRift-d0 pins
+# its own commit (c2ecc49d at this writing); the two are no longer the same.
+# Moving this pin is a decision with its own evidence: rebuild, run ./test.sh,
+# and the external rows too.
+#
+# MOVED 2026-11-23 from f1523924 to 9371dbe6 (krc 2.11.0, KernRift main of
+# 2026-11-22, 108 commits on), at the user's request: "the compiler has grown,
+# so it may reveal bugs -- in ApexRift it immediately did". Here it revealed
+# none: the full gate on 9371dbe6 is 180 passed, 0 failed, 1 skipped (the tap),
+# external rows included -- the x86 kernel, UEFI, +diag and GOP rows against
+# inputs rebuilt from the same ApexRift tree with the OLD compiler (so the
+# kernel's size, which src/morgana-q35.kr's fixed-ESP map is measured for,
+# stayed 0x23A pages and only Morgana itself changed compiler).
+#
+# ON GITHUB: 9371dbe6 is on KernRift's main (checked 2026-11-30). A pin that
+# names a commit not yet pushed can still be bootstrapped from a local
+# checkout:  KRC_REPO=../KernRift ci/bootstrap-krc.sh
+#
+# SEED v2.9.0 -> v2.11.0 on 2026-11-30 (the newest release): an older seed
+# only has to compile the pinned source once, but the further the source moves
+# past it, the likelier it uses something the seed cannot compile.
+#
+# SEED is a released binary used only to compile the pinned source; the
+# compiler that builds Morgana is the self-compiled fixed point
+# (ci/bootstrap-krc.sh). This keeps the bootstrap free of Rust.
+KERNRIFT_REPO=https://github.com/Heniokhos-Systems/KernRift.git
+KERNRIFT_REF=9371dbe66b249c8e1d0ecc513499503db0c61e76
+SEED_RELEASE=v2.11.0
+SEED_ASSET=krc-linux-x86_64

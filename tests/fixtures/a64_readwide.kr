@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_readwide.kr -- a begonia guest that READS one byte in every 64 KiB of
+// the 200 MiB above 0x40300000, writes nothing there, and stops on WFI.
+//
+// WHY: guest RAM is materialised in 64 KiB chunks on first WRITE; a chunk
+// never written reads as zero and must cost nothing. The phone's kernel reads
+// 4,096 chunks and writes 714 -- if reads materialised, its preflight would
+// pass the 192 MiB cap and stop short of its shell. This proves the rule
+// without the phone's Image: the run's `ram` line must stay at the few chunks
+// the image and its stack occupy.
+//
+// THE SUM IS STORED, because krc drops a load whose value is never used.
+static u64[1] SUM
+fn main() -> uint64 {
+    uint64 a = 0x40300000
+    uint64 end = 0x40300000 + 209715200
+    uint64 sum = 0
+    while a < end {
+        sum = sum + load8(a)
+        a = a + 65536
+    }
+    SUM[0] = sum
+    asm { "wfi" }
+    while 1 { }
+    return 0
+}

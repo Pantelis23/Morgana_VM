@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_exc_irq_el0.kr -- a timer IRQ that interrupts a program spinning at EL0.
+// Taking it must move to EL1 and SP_EL1 and mask all of DAIF: the handler
+// reads CurrentEL 0x4, DAIF 0x3c0, an SP outside the program's stack, and the
+// program's stack (filled with 0xA5) untouched. An emulator that takes the IRQ
+// without leaving EL0 runs the handler on SP_EL0 -- the program's stack -- and
+// reports CurrentEL 0. See tests/guest/arm64/a64_exc_probe.kr. Compared with
+// QEMU; the GIC and timer setup is ApexRift's a64_gic_init, cut down.
+import "../guest/arm64/a64_exc_probe.kr"
+
+fn a64_fault_after_report() { probe_report()  while 1 { } }
+
+static uint64 GICD = 0x8000000
+static uint64 GICR = 0x80a0000
+fn icc_sre_get() -> uint64 { uint64 r = 0  asm { "mrs x0, icc_sre_el1" } out(x0 -> r)  return r }
+fn icc_sre_set(uint64 v)  { asm { "msr icc_sre_el1, x0" } in(v -> x0) }
+fn icc_pmr_set(uint64 v)  { asm { "msr icc_pmr_el1, x0" } in(v -> x0) }
+fn icc_bpr1_set(uint64 v) { asm { "msr icc_bpr1_el1, x0" } in(v -> x0) }
+fn icc_grp1_set(uint64 v) { asm { "msr icc_igrpen1_el1, x0" } in(v -> x0) }
+fn cntp_tval_set(uint64 v) { asm { "msr cntp_tval_el0, x0" } in(v -> x0) }
+fn cntp_ctl_set(uint64 v)  { asm { "msr cntp_ctl_el0, x0" } in(v -> x0) }
+fn cntfrq() -> uint64 { uint64 r = 0  asm { "mrs x0, cntfrq_el0" } out(x0 -> r)  return r }
+
+fn wait_rwp() {
+    uint64 i = 0
+    while i < 100000 {
+        if (load32(GICD) & 0x80000000) == 0 { return }
+        i = i + 1
+    }
+}
+
+fn gic_timer_init() {
+    store32(GICD, load32(GICD) | 0x10)          // ARE
+    wait_rwp()
+    store32(GICD, load32(GICD) | 0x02)          // EnableGrp1
+    wait_rwp()
+    store32(GICR + 0x14, load32(GICR + 0x14) & 0xFFFFFFFD)   // WAKER.ProcessorSleep = 0
+    uint64 w = 0
+    while w < 100000 {
+        if (load32(GICR + 0x14) & 4) == 0 { w = 100000 } else { w = w + 1 }
+    }
+    uint64 sgi = GICR + 0x10000
+    store32(sgi + 0x80, load32(sgi + 0x80) | (1 << 30))      // PPI 30 in group 1
+    store8(sgi + 0x400 + 30, 0xA0)                           // its priority
+    store32(sgi + 0x100, 1 << 30)                            // enable it
+    icc_sre_set(icc_sre_get() | 1)
+    asm { "isb" }
+    icc_pmr_set(0xF0)
+    icc_bpr1_set(0)
+    icc_grp1_set(1)
+    asm { "isb" }
+    cntp_tval_set(cntfrq() / 1000)                           // 1 ms
+    cntp_ctl_set(1)
+}
+
+fn main() {
+    puts("=== a64 exception entry: IRQ from EL0 ===")  nl()
+    a64_vectors_init()
+    gic_timer_init()
+    probe_stack_fill()
+    // `b .` FIRST, not a nop: the IRQ is already pending at the eret, and
+    // QEMU and morgana-a64 notice it one instruction apart -- so with any
+    // other first word ELR would differ for a reason that is timing, not
+    // architecture.
+    uint64 entry = probe_el0_code(0x14000000)                // b .
+    probe_el0_enter(entry, probe_stack_top())
+    puts("eret returned")  nl()
+    while 1 { }
+}

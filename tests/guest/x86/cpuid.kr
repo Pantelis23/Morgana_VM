@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// cpuid.kr -- the CPU's identity as a guest reads it, one line per leaf:
+//   cpuid <leaf>.<sub>=<eax> <ebx> <ecx> <edx>
+// Basic leaves 0..max (subleaves 0..3 of 4, 7, 0xB and 0xD), the leaf above
+// the maximum, the hypervisor leaf 0x40000000, the extended leaves to their
+// maximum and the one above it. Shared by the multiboot witness
+// (x86_cpuid_witness.kr, against QEMU) and the UEFI facts witness (against
+// OVMF): both machines are QEMU's qemu64. Uses uefi.kr's printing.
+import "uefi.kr"
+
+// THE LABEL IS PRINTED FIRST: krc before KernRift #214 could land an asm
+// out() in the register an in() variable still lived in, so `leaf` read after
+// the asm was EBX (found here, fixed upstream; the pin has the fix, the order
+// is kept so an older compiler still prints the right label).
+fn cpuid_line(uint64 leaf, uint64 sub) {
+    wrs("cpuid ")  wrhex(leaf)  wr(46)  wrd(sub)  wr(61)
+    uint64 a = 0
+    uint64 b = 0
+    uint64 c = 0
+    uint64 d = 0
+    asm { "cpuid" } in(leaf -> rax, sub -> rcx) out(rax -> a, rbx -> b, rcx -> c, rdx -> d)
+    wrhex(a & 0xFFFFFFFF)  wr(32)  wrhex(b & 0xFFFFFFFF)  wr(32)  wrhex(c & 0xFFFFFFFF)  wr(32)  wrhex(d & 0xFFFFFFFF)  wr(10)
+}
+fn cpuid_leaf(uint64 leaf) {
+    if leaf == 4 || leaf == 7 || leaf == 0xB || leaf == 0xD {
+        uint64 s = 0
+        while s < 4 { cpuid_line(leaf, s)  s = s + 1 }
+    } else { cpuid_line(leaf, 0) }
+}
+fn cpuid_dump() {
+    uint64 max = cpuid_eax(0)
+    uint64 l = 0
+    while l <= max { cpuid_leaf(l)  l = l + 1 }
+    cpuid_line(max + 1, 0)                          // above the maximum
+    cpuid_line(0x40000000, 0)
+    cpuid_line(0x40000001, 0)
+    uint64 emax = cpuid_eax(0x80000000)
+    l = 0x80000000
+    while l <= emax && l < 0x80000020 { cpuid_line(l, 0)  l = l + 1 }
+    cpuid_line(emax + 1, 0)
+}

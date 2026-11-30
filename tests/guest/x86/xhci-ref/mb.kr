@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/guest/x86/xhci-ref/mb.kr -- the reference driver's multiboot shim: the
+// six functions core.kr runs on, for QEMU's `pc` machine (SeaBIOS, -kernel)
+// and morgana-x86's multiboot machine.
+//
+//   COM1 at 0x3F8 for the transcript;
+//   PCI configuration through CF8/CFC (mechanism 1), as D1 uses;
+//   memory: a bump allocator from 16 MiB, inside the 512 MiB both machines
+//     give and inside the boot stub's identity map; nothing above 4 GiB exists
+//     here, so `high` is ignored;
+//   time: the ACPI PM timer at 0x608 (the FADT's PM_TMR_BLK on QEMU's PIIX4,
+//     and morgana's), 3.579545 MHz, 24 bits -- the same clock on both machines,
+//     unlike the TSC.
+
+import "../../../../ci/.krc/kernrift/std/x86.kr"
+
+fn sh_out(uint64 c) { outb(0x3F8, c) }
+
+fn sh_cfg_addr(uint64 bdf, uint64 off) -> uint64 { return 0x80000000 | (bdf << 8) | (off & 0xFC) }
+fn sh_cfg_rd(uint64 bdf, uint64 off, uint64 n) -> uint64 {
+    outl(0xCF8, sh_cfg_addr(bdf, off))
+    uint64 v = inl(0xCFC) & 0xFFFFFFFF
+    v = v >> ((off & 3) * 8)
+    if n == 1 { return v & 0xFF }
+    if n == 2 { return v & 0xFFFF }
+    return v
+}
+fn sh_cfg_wr(uint64 bdf, uint64 off, uint64 n, uint64 v) {
+    outl(0xCF8, sh_cfg_addr(bdf, off))
+    if n == 1 { outb(0xCFC + (off & 3), v)  return }
+    if n == 2 { outw(0xCFC + (off & 2), v)  return }
+    outl(0xCFC, v)
+}
+
+static uint64 sh_brk = 0x1000000
+fn sh_alloc(uint64 bytes, uint64 align, uint64 high) -> uint64 {
+    uint64 a = (sh_brk + align - 1) & (0 - align)
+    sh_brk = a + bytes
+    uint64 i = 0
+    while i < bytes { store8(a + i, 0)  i = i + 1 }
+    return a
+}
+
+static uint64 sh_pm_last = 0
+static uint64 sh_pm_acc = 0
+static uint64 sh_pm_on = 0
+fn sh_ticks() -> uint64 {
+    uint64 t = inl(0x608) & 0xFFFFFF
+    if sh_pm_on == 0 { sh_pm_on = 1  sh_pm_last = t }
+    sh_pm_acc = sh_pm_acc + ((t - sh_pm_last) & 0xFFFFFF)
+    sh_pm_last = t
+    return sh_pm_acc
+}
+fn sh_now_us() -> uint64 { return (sh_ticks() * 1000000) / 3579545 }
+fn sh_usleep(uint64 us) {
+    uint64 end = sh_now_us() + us
+    while sh_now_us() < end { cpu_relax() }
+}
+
+// THE BAR MUST BE MAPPED: the boot stub's identity map does not reach QEMU's
+// 0xFEBF0000 (measured: a #PF at CR2 = the BAR, then a triple fault). Map the
+// 2 MiB pages holding [phys, phys+len) identity, uncached (PCD|PWT), through
+// the live tables, adding a page directory where the GiB has none. morgana-x86
+// does not translate, so there this only writes RAM.
+fn sh_tab(uint64 e) -> uint64 {
+    if (load64(e) & 1) == 0 { store64(e, sh_alloc(4096, 4096, 0) | 3) }
+    return load64(e) & 0x000FFFFFFFFFF000
+}
+fn sh_mmio(uint64 phys, uint64 len) {
+    uint64 a = phys & (0 - 0x200000)
+    while a < phys + len {
+        uint64 pdpt = sh_tab((read_cr3() & 0x000FFFFFFFFFF000) + ((a >> 39) & 511) * 8)
+        uint64 pde = pdpt + ((a >> 30) & 511) * 8
+        if (load64(pde) & 0x80) != 0 { a = a + 0x200000 }       // already a 1 GiB page
+        else {
+            uint64 pd = sh_tab(pde)
+            store64(pd + ((a >> 21) & 511) * 8, a | 0x9B)           // P RW PWT PCD PS
+            a = a + 0x200000
+        }
+    }
+    write_cr3(read_cr3())
+}

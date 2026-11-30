@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// src/morgana-usb.kr -- the USB devices behind morgana-x86's xHCI ports.
+//
+// A device is its descriptors and its answers to the standard requests (USB
+// 2.0 §9.4) and the HID class requests it needs (HID 1.11 §7.2). It knows the
+// MPS0 its own descriptor declares; the xHCI tells it the MPS0 the driver put
+// in EP0's context, and a packet longer than that is babble (Task 12).
+//
+// THE DEVICES:
+//   UD_QEMU_KBD  QEMU 10.2.1's usb-kbd with usb_version=1 (hw/usb/dev-hid.c,
+//                desc.c), held to QEMU by scripts/xhci-vs-qemu.sh.
+//   UD_G815_KBD  the laptop's keyboard, 0b05:19b6 on 80:14.0's port 4: its
+//                device and configuration descriptors are the bytes read on
+//                2026-11-13 (tests/fixtures/g815/kbd-0b05-19b6.txt): USB 2.0,
+//                full speed, MPS0 64; interface 0 a boot keyboard (03/01/01,
+//                0x81, 64 bytes, every 1 ms), interface 1 vendor HID (0x82).
+//                It sends 8-byte boot reports on 0x81.
+//   UD_G815_CAM  80:14.0's port 5: 2b7e:c711, a high-speed UVC camera, and
+//   UD_G815_BT   port 14: 8087:0036, full-speed Intel Bluetooth -- their device
+//                and configuration descriptors as read on 2026-11-13
+//                (tests/fixtures/g815/usb-ports-5-14-19.txt). They answer
+//                enumeration; nothing else (their endpoints NAK).
+
+static uint64 UD_QEMU_KBD = 1
+static uint64 UD_G815_KBD = 2
+static uint64 UD_G815_CAM = 3
+static uint64 UD_G815_BT = 4
+static uint64 ud_kbd_var = 0                   // the keyboard's variant: 4 mps8, 5 lowspeed, 7 stall (xx_variant's numbers)
+static uint64 ud_stalled = 0                   // --xhci-variant=stall: the one STALL has been given
+static u64[8] ud_rep1                          // interface 1's HID report descriptor
+static u64[8] ud_rep1_len
+static uint64 UD_MAX = 8
+static uint64 UD_STALL = 0x100000              // ud_control's answers that are not byte counts
+static uint64 UD_BABBLE = 0x100001
+static uint64 UD_NAK = 0x100002
+static uint64 ud_n = 0
+static u64[8] ud_kind
+static u64[8] ud_speed_v                       // 1 FS, 2 LS, 3 HS (the default speed IDs, §7.2.2.1.1)
+static u64[8] ud_dev                           // its device descriptor (18 bytes)
+static u64[8] ud_cfg                           // its configuration descriptor, whole
+static u64[8] ud_cfg_len
+static u64[8] ud_rep0                          // interface 0's HID report descriptor
+static u64[8] ud_rep0_len
+static u64[8] ud_addr
+static u64[8] ud_config
+static u64[8] ud_protocol                      // HID: 0 boot, 1 report (the default after reset, HID §7.2.6)
+static u64[8] ud_idle
+
+// --- QEMU's usb-kbd ---------------------------------------------------------------------
+// The device descriptor: dev-hid.c:331 desc_device_keyboard (bcdUSB 0x0100,
+// MPS0 8, one configuration) with desc_keyboard's ids (:369: 0627:0001,
+// bcdDevice 0, strings 1, 4 and 11) -- and bcdUSB raised to 0x0200 because the
+// device has MS OS descriptors (desc.c:22-29), as QEMU's transcript shows.
+static u8[18] UD_QEMU_KBD_DEV
+// The configuration: :335 (value 1, iConfiguration 8 (STR_CONFIG_KEYBOARD), ONE|WAKEUP, 100 mA) with
+// :201 desc_iface_keyboard (03/01/01, the HID descriptor: 1.11, a 63-byte
+// report descriptor) and its endpoint (0x81 interrupt, 8 bytes, bInterval 10).
+static u8[34] UD_QEMU_KBD_CFG
+// dev-hid.c:526 qemu_keyboard_hid_report_descriptor
+static u8[63] UD_QEMU_KBD_REP
+// tests/fixtures/g815/kbd-0b05-19b6.txt, its DESC lines, byte for byte
+static u8[18] UD_G815_KBD_DEV
+static u8[59] UD_G815_KBD_CFG
+static u8[18] UD_G815_CAM_DEV
+static u8[1250] UD_G815_CAM_CFG
+static u8[18] UD_G815_BT_DEV
+static u8[200] UD_G815_BT_CFG
+// ITS TWO HID REPORT DESCRIPTORS ARE INVENTED, PROVISIONAL(P-034): Windows
+// user mode cannot read them, and the dump app (tools/g815-dump/) will. Their
+// lengths are measured (the HID descriptors say 0x1a3 = 419 and 0x147 = 327):
+// interface 0 the HID 1.11 App. E.6 boot keyboard descriptor, padded with a
+// vendor collection of Usage items to 419 bytes; interface 1 a vendor-page
+// collection of 327.
+static u8[419] UD_G815_KBD_REP0
+static u8[327] UD_G815_KBD_REP1
+fn ud_hex(uint64 dst, uint64 s) {
+    uint64 i = 0
+    while load8(s + i * 2) != 0 {
+        uint64 h = load8(s + i * 2)
+        uint64 l = load8(s + i * 2 + 1)
+        if h >= 97 { h = h - 87 } else { h = h - 48 }
+        if l >= 97 { l = l - 87 } else { l = l - 48 }
+        store8(dst + i, h * 16 + l)
+        i = i + 1
+    }
+}
+fn ud_tables() {
+    ud_hex(UD_QEMU_KBD_DEV, "120100020000000827060100000001040b01")
+    ud_hex(UD_QEMU_KBD_CFG, "09022200010108a032090400000103010100092111010001223f000705810308000a")
+    ud_hex(UD_G815_KBD_DEV, "1201000200000040050bb619180301020001")
+    ud_hex(UD_G815_KBD_CFG, "09023b00020100e03209040000010301010009211001000122a3010705810340000109040100010300000009211001000122470107058203400002")
+    ud_hex(UD_G815_CAM_DEV, "12010102ef0201407e2b11c7030003010201")
+    ud_hex(UD_G815_CAM_CFG, "0902e20405010480fa080b00020e03000509040000010e0100050d240110016e00c0e1e40001011224020101020000000000000000030e00240c240502010000027f1700000924030301010007001d2406048ca72912b4479440b0cedb07386fb9380201020400060000001d2406075a10b82613077048979dda79444bb68e01010404001000000707058303200006052503200009040100000e0200000f24010259028100030101000100000b2406010801010000000022240701018007380400c0a91d0080533b00483f001516050002151605002a2c0a0022240702010005c0030000941100002823008025001516050002151605002a2c0a0022240703010005d00200002f0d00005e1a00201c001516050002151605002a2c0a0022240704018002e001000065040000ca08006009001516050002151605002a2c0a0022240705018002680100c04b0300809706000807001516050002151605002a2c0a00222407060160012001004073010080e602001803001516050002151605002a2c0a0022240707014001f0000040190100803202005802001516050002151605002a2c0a002224070801b000900000d05c0000a0b90000c600001516050002151605002a2c0a0006240d0101011b240402085955593200001000800000aa00389b711001000000001e24050101800738040040e3090040e30900483f0080841e000180841e001e240502010005d0020000ca080000ca0800201c0040420f000140420f0022240503018002e001000065040000ca08006009001516050002151605002a2c0a0022240504018002680100c04b0300809706000807001516050002151605002a2c0a00222405050160012001004073010080e602001803001516050002151605002a2c0a0022240506014001f0000040190100803202005802001516050002151605002a2c0a002224050701b000900000d05c0000a0b90000c600001516050002151605002a2c0a002224050801a00078000050460000a08c00009600001516050002151605002a2c0a0006240d01010109040101010e0200000705810580000109040102010e0200000705810500020109040103010e02000007058105fc030109040104010e02000007058105000b0109040105010e02000007058105fc0b0109040106010e0200000705810500130109040107010e02000007058105d41301080b02020e03000609040200010e0101060d240150017f00c0e1e40001031224020901020000000000000000030000240924030c0101000e001d24060b73dab545c1233d4aa368610f078c43970001090400000000001d24060a8ca72912b4479440b0cedb07386fb93802010b0400060000001d24060edc953f0f32264e4c92c9a04782f43bc802010a04200100000907058503200006052503200009040300000e0201000e2401014d0082000c01010001001b240401013200000002001000800000aa00389b710801000000001e240501018002680100c04b0300c04b03008403002a2c0a00012a2c0a0006240d01010109040301010e0201000705820580000109040302010e0201000705820500010109040303010e0201000705820500020109040304010e0201000705820500030109040305010e02010007058205fc030109040306010e02010007058205400a0109040307010e020100070582054c0a01080b0401fe01000b0904040000fe01010b09210fc80000101001")
+    ud_hex(UD_G815_BT_DEV, "12010002e001014087803600000000000001")
+    ud_hex(UD_G815_BT_CFG, "0902c800020100e0320904000003e00101000705810340000107050202400001070582024000010904010002e001010007050301000001070583010000010904010102e001010007050301090001070583010900010904010202e001010007050301110001070583011100010904010302e001010007050301190001070583011900010904010402e001010007050301210001070583012100010904010502e001010007050301310001070583013100010904010602e0010100070503013f0001070583013f0001")
+    ud_hex(UD_G815_KBD_REP0, "05010906a10175019508050719e029e715002501810295017508810195057501050819012905910295017503910195067508150025ff0507190029ff8100c00600ff0901a101090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901c0")
+    ud_hex(UD_G815_KBD_REP1, "0600ff0901a1010a010009010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901090109010901c0")
+    ud_hex(UD_QEMU_KBD_REP, "05010906a10175019508050719e029e715002501810295017508810195057501050819012905910295017503910195067508150025ff0507190029ff8100c0")
+}
+
+fn ud_new(uint64 kind) -> uint64 {
+    if ud_n == 0 { ud_tables() }
+    uint64 d = ud_n
+    ud_n = ud_n + 1
+    ud_kind[d] = kind
+    if kind == UD_QEMU_KBD {
+        if ud_kbd == 0 { ud_kbd = d + 1 }
+        ud_speed_v[d] = 1
+        ud_dev[d] = UD_QEMU_KBD_DEV
+        ud_cfg[d] = UD_QEMU_KBD_CFG  ud_cfg_len[d] = 34
+        ud_rep0[d] = UD_QEMU_KBD_REP  ud_rep0_len[d] = 63
+    }
+    if kind == UD_G815_CAM {
+        ud_speed_v[d] = 3
+        ud_dev[d] = UD_G815_CAM_DEV
+        ud_cfg[d] = UD_G815_CAM_CFG  ud_cfg_len[d] = 1250
+    }
+    if kind == UD_G815_BT {
+        ud_speed_v[d] = 1
+        ud_dev[d] = UD_G815_BT_DEV
+        ud_cfg[d] = UD_G815_BT_CFG  ud_cfg_len[d] = 200
+    }
+    if kind == UD_G815_KBD {
+        if ud_kbd == 0 { ud_kbd = d + 1 }
+        ud_speed_v[d] = 1
+        ud_dev[d] = UD_G815_KBD_DEV
+        ud_cfg[d] = UD_G815_KBD_CFG  ud_cfg_len[d] = 59
+        ud_rep0[d] = UD_G815_KBD_REP0  ud_rep0_len[d] = 419
+        ud_rep1[d] = UD_G815_KBD_REP1  ud_rep1_len[d] = 327
+        // --xhci-variant=mps8: the descriptor says MPS0 8 (PROVISIONAL(P-035):
+        // the other bytes measured); lowspeed: a low-speed keyboard, MPS0 8 and
+        // its interrupt endpoints 8 bytes every 10 ms (USB 2.0 §5.7.4's floor
+        // for low speed) -- an invented descriptor, PROVISIONAL(P-036)
+        if ud_kbd_var == 4 || ud_kbd_var == 5 {
+            memcpy(UD_G815_KBD_VDEV, UD_G815_KBD_DEV, 18)
+            store8(UD_G815_KBD_VDEV + 7, 8)
+            ud_dev[d] = UD_G815_KBD_VDEV
+        }
+        if ud_kbd_var == 5 {
+            ud_speed_v[d] = 2
+            memcpy(UD_G815_KBD_VCFG, UD_G815_KBD_CFG, 59)
+            store16(UD_G815_KBD_VCFG + 9 + 9 + 9 + 4, 8)  store8(UD_G815_KBD_VCFG + 9 + 9 + 9 + 6, 10)
+            store16(UD_G815_KBD_VCFG + 9 + 9 + 9 + 7 + 9 + 9 + 4, 8)  store8(UD_G815_KBD_VCFG + 9 + 9 + 9 + 7 + 9 + 9 + 6, 10)
+            ud_cfg[d] = UD_G815_KBD_VCFG
+        }
+    }
+    ud_reset(d)
+    return d
+}
+fn ud_speed(uint64 d) -> uint64 { return ud_speed_v[d] }
+// A bus reset (USB 2.0 §9.1.2): address 0, unconfigured; HID back to the
+// report protocol (HID §7.2.6).
+fn ud_reset(uint64 d) {
+    ud_addr[d] = 0
+    ud_config[d] = 0
+    ud_protocol[d] = 1
+    ud_idle[d] = 0
+}
+
+// One control request: `setup` the 8-byte SETUP packet as a little-endian
+// u64; IN data goes to `buf` (host memory), at most `len` bytes; `mps0` is
+// what EP0's context says. Returns the bytes moved, or UD_STALL.
+fn ud_copy(uint64 buf, uint64 src, uint64 n, uint64 len) -> uint64 {
+    if n > len { n = len }
+    memcpy(buf, src, n)
+    return n
+}
+// BABBLE (xHCI §4.10.2.4): the device sends its data in packets of its own
+// MPS0 (its descriptor's bMaxPacketSize0); a packet longer than the MPS0 the
+// driver put in EP0's context is babble. So a driver that never re-evaluates
+// the laptop keyboard's MPS0 of 64 reads its first 8 bytes, and babbles on 18.
+//
+// And the other way: a device whose MPS0 is SMALLER than the context's sends
+// a full packet of its own size, which the host reads as short (it expected
+// up to the context's) -- the data stage ends there (USB 2.0 §5.5.3, §8.5.3):
+// the first packet's bytes only.
+fn ud_babble(uint64 d, uint64 n, uint64 mps0) -> uint64 {
+    uint64 own = load8(ud_dev[d] + 7)
+    uint64 first = n
+    if first > own { first = own }
+    if first > mps0 { return UD_BABBLE }
+    if own < mps0 && n > own { return own }
+    return n
+}
+fn ud_control(uint64 d, uint64 setup, uint64 buf, uint64 len, uint64 mps0) -> uint64 {
+    uint64 rt = setup & 0xFF
+    uint64 req = (setup >> 8) & 0xFF
+    uint64 val = (setup >> 16) & 0xFFFF
+    uint64 idx = (setup >> 32) & 0xFFFF
+    uint64 wl = (setup >> 48) & 0xFFFF
+    if wl < len { len = wl }
+    if rt == 0x80 && req == 6 {                           // GET_DESCRIPTOR (§9.4.3)
+        uint64 ty = val >> 8
+        if ty == 1 { return ud_babble(d, ud_copy(buf, ud_dev[d], 18, len), mps0) }
+        if ty == 2 && (val & 0xFF) == 0 { return ud_babble(d, ud_copy(buf, ud_cfg[d], ud_cfg_len[d], len), mps0) }
+        if ty == 3 {
+            // string descriptors: QEMU's are in dev-hid.c, the laptop's were
+            // never read -- not modelled for either, rather than a wrong answer
+            xe_stop_note(XE_XHCI, "a string descriptor request: string descriptors are not modelled (the laptop's were never read)")
+            return UD_STALL
+        }
+        return UD_STALL
+    }
+    if rt == 0x81 && req == 6 && (val >> 8) == 0x22 && idx == 0 && ud_rep0[d] != 0 {   // HID report (HID §7.1.1)
+        return ud_babble(d, ud_copy(buf, ud_rep0[d], ud_rep0_len[d], len), mps0)
+    }
+    if rt == 0x81 && req == 6 && (val >> 8) == 0x22 && idx == 1 && ud_rep1[d] != 0 {
+        return ud_babble(d, ud_copy(buf, ud_rep1[d], ud_rep1_len[d], len), mps0)
+    }
+    if rt == 0x00 && req == 5 && wl == 0 { ud_addr[d] = val & 0x7F  return 0 }        // SET_ADDRESS (§9.4.6)
+    // SET_CONFIGURATION (§9.4.7): 0, or the configuration the device has
+    // (bConfigurationValue); another value is a Request Error, a STALL (§9.4.7)
+    if rt == 0x00 && req == 9 && wl == 0 {
+        if (val & 0xFF) != 0 && (val & 0xFF) != load8(ud_cfg[d] + 5) { return UD_STALL }
+        ud_config[d] = val & 0xFF
+        return 0
+    }
+    // the HID class requests name an interface the device has (bNumInterfaces), else STALL
+    if rt == 0x21 && idx >= load8(ud_cfg[d] + 4) { return UD_STALL }
+    if rt == 0x21 && req == 0x0B && wl == 0 { ud_protocol[d] = val & 1  return 0 }     // SET_PROTOCOL (HID §7.2.6)
+    // --xhci-variant=stall: the keyboard STALLs its first SET_IDLE (a protocol
+    // stall, USB 2.0 §8.5.3.4: cleared by the next SETUP)
+    if rt == 0x21 && req == 0x0A && ud_kbd_var == 7 && ud_stalled == 0 && ud_kind[d] == UD_G815_KBD { ud_stalled = 1  return UD_STALL }
+    if rt == 0x21 && req == 0x0A && wl == 0 { ud_idle[d] = val >> 8  return 0 }        // SET_IDLE (HID §7.2.4)
+    return UD_STALL                                           // a request this device does not answer (§9.2.7)
+}
+
+// --- the keys (--usb-keys=FILE) ------------------------------------------------------------
+// FILE: one key or chord per line, QMP qcodes separated by spaces (`shift h`),
+// typed as QEMU's send-key types them: the keys pressed in order, then
+// released in reverse. Each press or release is one boot report (modifiers,
+// 0, six usages; HID 1.11 App. B.1), the usages kept as hid.c keeps them
+// (:324-331 appended; :313-316 a release swaps the last into its place).
+// Timing is not compared: the first report goes 1 ms after the keyboard's
+// endpoint is first polled with a TRB waiting, each next one 1 ms after the
+// last was taken.
+static u32[4096] ud_kev                        // usage | down << 8 | modifier << 9
+static uint64 ud_kev_n = 0
+static uint64 ud_kev_i = 0
+static uint64 ud_kbd = 0                       // the keyboard the keys go to, + 1
+static uint64 ud_next_ns = 0
+static uint64 ud_mods = 0
+static u8[8] ud_keys
+static uint64 ud_nkeys = 0
+static u8[64] ud_badkey                        // the unknown name, for the message
+static u8[65536] ud_kfile
+static u8[18] UD_G815_KBD_VDEV
+static u8[59] UD_G815_KBD_VCFG
+static u64[16] ud_w                            // a line's words
+static u8[8] ud_r                              // a report being built
+// A qcode's HID usage (HID Usage Tables §10), or a modifier's bit | 0x100; 0
+// when this model does not know it.
+fn ud_qcode(uint64 w) -> uint64 {
+    uint64 n = cstr_len(w)
+    uint64 c = load8(w)
+    if n == 1 && c >= 97 && c <= 122 { return 4 + c - 97 }
+    if n == 1 && c >= 49 && c <= 57 { return 30 + c - 49 }
+    if n == 1 && c == 48 { return 39 }
+    if cstr_eq(w, "ret") != 0 { return 40 }
+    if cstr_eq(w, "esc") != 0 { return 41 }
+    if cstr_eq(w, "backspace") != 0 { return 42 }
+    if cstr_eq(w, "tab") != 0 { return 43 }
+    if cstr_eq(w, "spc") != 0 { return 44 }
+    if cstr_eq(w, "ctrl") != 0 { return 0x101 }
+    if cstr_eq(w, "shift") != 0 { return 0x102 }
+    if cstr_eq(w, "alt") != 0 { return 0x104 }
+    if cstr_eq(w, "ctrl_r") != 0 { return 0x110 }
+    if cstr_eq(w, "shift_r") != 0 { return 0x120 }
+    return 0
+}
+// 0 loaded; 1 unreadable; 2 an unknown key (named in ud_badkey).
+fn ud_keys_load(uint64 path) -> uint64 {
+    uint64 fd = h_open(path, 0, 0)
+    if h_is_err(fd) != 0 { return 1 }
+    uint64 n = h_read(fd, ud_kfile, 65535)
+    h_close(fd)
+    if h_is_err(n) != 0 { return 1 }
+    store8(ud_kfile + n, 0)
+    uint64 i = 0
+    while i < n {
+        // one line: its words, pressed in order, released in reverse
+        uint64 nw = 0
+        while i < n && load8(ud_kfile + i) != 10 {
+            while i < n && load8(ud_kfile + i) == 32 { store8(ud_kfile + i, 0)  i = i + 1 }
+            if i < n && load8(ud_kfile + i) != 10 {
+                if nw < 16 { ud_w[nw] = ud_kfile + i  nw = nw + 1 }
+                while i < n && load8(ud_kfile + i) != 32 && load8(ud_kfile + i) != 10 { i = i + 1 }
+            }
+        }
+        if i < n { store8(ud_kfile + i, 0)  i = i + 1 }
+        uint64 k = 0
+        while k < nw {
+            uint64 u = ud_qcode(ud_w[k])
+            if u == 0 { cstr_copy(ud_badkey, ud_w[k], 64)  return 2 }
+            if ud_kev_n < 4094 { ud_kev[ud_kev_n] = (u & 0xFF) | 0x100 | ((u >> 8) << 9)  ud_kev_n = ud_kev_n + 1 }
+            k = k + 1
+        }
+        while k > 0 {
+            k = k - 1
+            uint64 u = ud_qcode(ud_w[k])
+            if ud_kev_n < 4094 { ud_kev[ud_kev_n] = (u & 0xFF) | ((u >> 8) << 9)  ud_kev_n = ud_kev_n + 1 }
+        }
+    }
+    return 0
+}
+fn ud_key_apply(uint64 ev) {
+    uint64 u = ev & 0xFF
+    uint64 down = (ev >> 8) & 1
+    if ((ev >> 9) & 1) != 0 {
+        if down != 0 { ud_mods = ud_mods | u } else { ud_mods = ud_mods & (0xFF ^ u) }
+        return
+    }
+    if down != 0 {
+        if ud_nkeys < 6 { store8(ud_keys + ud_nkeys, u)  ud_nkeys = ud_nkeys + 1 }
+        return
+    }
+    uint64 j = ud_nkeys
+    while j > 0 {
+        j = j - 1
+        if load8(ud_keys + j) == u {
+            ud_nkeys = ud_nkeys - 1
+            store8(ud_keys + j, load8(ud_keys + ud_nkeys))
+            store8(ud_keys + ud_nkeys, 0)
+            return
+        }
+    }
+}
+// An interrupt-IN poll: the next report when one is due, else NAK.
+fn ud_intr_in(uint64 d, uint64 ep, uint64 buf, uint64 len) -> uint64 {
+    if ud_kbd != d + 1 || ep != 1 { return UD_NAK }
+    // an unconfigured device's endpoints do not answer (USB 2.0 §9.1.1.5)
+    if ud_config[d] == 0 { return UD_NAK }
+    // the laptop keyboard in the report protocol: its reports there are
+    // unmeasured (P-034) -- a named stop, not boot reports passed off as them.
+    // (QEMU's usb-kbd sends the same 8 bytes in either protocol: hid.c.)
+    if ud_kind[d] == UD_G815_KBD && ud_protocol[d] == 1 {
+        xe_stop_note(XE_XHCI, "the laptop keyboard polled in the report protocol: its reports there are unmeasured (P-034); a boot keyboard driver sends SET_PROTOCOL(boot)")
+        return UD_NAK
+    }
+    if ud_kev_i >= ud_kev_n { return UD_NAK }
+    uint64 now = xe_now_ns()
+    if ud_next_ns == 0 { ud_next_ns = now + 1000000  return UD_NAK }
+    if now < ud_next_ns { return UD_NAK }
+    ud_key_apply(ud_kev[ud_kev_i])
+    ud_kev_i = ud_kev_i + 1
+    ud_next_ns = now + 1000000
+    store8(ud_r, ud_mods)
+    store8(ud_r + 1, 0)
+    uint64 k = 0
+    while k < 6 { store8(ud_r + 2 + k, load8(ud_keys + k))  k = k + 1 }
+    if len > 8 { len = 8 }
+    memcpy(buf, ud_r, len)
+    return len
+}

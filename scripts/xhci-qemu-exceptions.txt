@@ -1,0 +1,15 @@
+# The differences scripts/report-diff.py forgives between QEMU (qemu-xhci + usb-kbd under
+# SeaBIOS) and morgana-x86 --xhci, for the reference driver's transcript
+# (scripts/xhci-vs-qemu.sh). CLASS<TAB>REGEX<TAB>REASON; each names ONE reference line.
+# test.sh counts the entries: adding one means changing that number with an argument.
+line	^reg pre\.usbcmd 	SeaBIOS drives the xHCI and leaves it running (R/S 1); morgana's multiboot machine runs no BIOS, so its controller is as power-on left it
+line	^reg pre\.usbsts 	the status of the controller SeaBIOS left running (EINT from its own events); morgana's is halted from power-on
+line	^reg pre\.config 	SeaBIOS set MaxSlotsEn for its own use; morgana's controller has had no driver yet
+line	^reg pre\.portsc\.1 	port 1 as SeaBIOS left it after its reset and enumeration (QEMU sets CSC on every port at HCRST, xhci_port_update; SeaBIOS enabled the keyboard on port 5); morgana's ports are as power-on left them
+line	^reg pre\.portsc\.2 	port 2 as SeaBIOS left it after its reset and enumeration (QEMU sets CSC on every port at HCRST, xhci_port_update; SeaBIOS enabled the keyboard on port 5); morgana's ports are as power-on left them
+line	^reg pre\.portsc\.3 	port 3 as SeaBIOS left it after its reset and enumeration (QEMU sets CSC on every port at HCRST, xhci_port_update; SeaBIOS enabled the keyboard on port 5); morgana's ports are as power-on left them
+line	^reg pre\.portsc\.4 	port 4 as SeaBIOS left it after its reset and enumeration (QEMU sets CSC on every port at HCRST, xhci_port_update; SeaBIOS enabled the keyboard on port 5); morgana's ports are as power-on left them
+line	^reg pre\.portsc\.5 	port 5 as SeaBIOS left it after its reset and enumeration (QEMU sets CSC on every port at HCRST, xhci_port_update; SeaBIOS enabled the keyboard on port 5); morgana's ports are as power-on left them
+line	^reg pre\.portsc\.6 	port 6 as SeaBIOS left it after its reset and enumeration (QEMU sets CSC on every port at HCRST, xhci_port_update; SeaBIOS enabled the keyboard on port 5); morgana's ports are as power-on left them
+line	^reg pre\.portsc\.7 	port 7 as SeaBIOS left it after its reset and enumeration (QEMU sets CSC on every port at HCRST, xhci_port_update; SeaBIOS enabled the keyboard on port 5); morgana's ports are as power-on left them
+line	^reg pre\.portsc\.8 	port 8 as SeaBIOS left it after its reset and enumeration (QEMU sets CSC on every port at HCRST, xhci_port_update; SeaBIOS enabled the keyboard on port 5); morgana's ports are as power-on left them

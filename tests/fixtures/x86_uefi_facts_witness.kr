@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_facts_witness.kr — what a UEFI application can read about the
+// machine it was started on, as numbers.
+//
+// WHAT IT IS FOR. morgana-x86 --uefi models QEMU's q35 machine as OVMF hands it
+// to an application.
+// This witness is the measurement that model is built from and the test that
+// holds it there: run under QEMU+OVMF it prints the reference; run under
+// morgana-x86 --uefi it must print the same bytes. It reads and prints; the
+// only firmware call it makes is none -- every fact comes from a table, a
+// register or a port, so nothing it does changes what the next line reads.
+//
+// ITS FIRST LINE IS `---`, where the comparison starts: OVMF's own output
+// (BdsDxe: loading ...) comes before it and is not part of the machine.
+//
+// Then it powers the machine off through the FADT's PM1a control block.
+
+import "../guest/x86/uefi.kr"
+import "../guest/x86/cpuid.kr"
+import "../guest/x86/mtrr.kr"
+import "../../ci/.krc/kernrift/std/idt.kr"
+
+// SS INSIDE AN INTERRUPT HANDLER at the same ring: unchanged (SDM 6.14.4 --
+// only a ring change loads a NULL SS). A software interrupt through an IDT
+// of the witness's own, OVMF's put back after.
+static uint64 ss_seen = 0
+fn ss_handle() {
+    uint64 v = 0
+    asm("0x8C 0xD0") out(rax -> v)                // mov eax, ss
+    ss_seen = v & 0xFFFF
+}
+@naked
+fn ss_stub() {
+    asm { "push rax" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    ss_handle()
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+static u8[16] OVMF_IDT
+static u8[16] IDT_BACK
+
+// Hex of a 16-byte GUID, in memory order.
+fn wrguid(uint64 p) { wrbytes(p, 16) }
+fn sig4(uint64 p) { wr(load8(p))  wr(load8(p + 1))  wr(load8(p + 2))  wr(load8(p + 3)) }
+
+fn cmos(uint64 i) -> uint64 { outb(0x70, i)  return inb(0x71) }
+
+fn cfg32(uint64 bdf, uint64 off) -> uint64 {
+    outl(0xCF8, 0x80000000 | (bdf << 8) | (off & 0xFC))
+    return inl(0xCFC) & 0xFFFFFFFF
+}
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 rsp = 0
+    asm { "mov rax, rsp" } out(rax -> rsp)
+    uint64 cs = 0
+    uint64 ss = 0
+    asm("0x8C 0xC8") out(rax -> cs)               // mov eax, cs
+    asm("0x8C 0xD0") out(rax -> ss)               // mov eax, ss
+    uint64 ds = 0
+    uint64 es = 0
+    uint64 fs = 0
+    uint64 gs = 0
+    asm("0x8C 0xD8") out(rax -> ds)               // mov eax, ds
+    asm("0x8C 0xC0") out(rax -> es)               // mov eax, es
+    asm("0x8C 0xE0") out(rax -> fs)               // mov eax, fs
+    asm("0x8C 0xE8") out(rax -> gs)               // mov eax, gs
+    uint64 fl = save_flags_cli()
+
+    wrs("---\n")
+    // --- the CPU as the firmware left it ---------------------------------------
+    lineh("cs", cs & 0xFFFF)
+    lineh("ss", ss & 0xFFFF)
+    lineh("ds", ds & 0xFFFF)
+    lineh("es", es & 0xFFFF)
+    lineh("fs", fs & 0xFFFF)
+    lineh("gs", gs & 0xFFFF)
+    uint64 c0 = read_cr0()
+    line("cr0_pg", (c0 >> 31) & 1)
+    line("cr0_pe", c0 & 1)
+    line("cr0_wp", (c0 >> 16) & 1)
+    lineh("cr4", read_cr4() & 0x6B0)
+    lineh("cr4_full", read_cr4())
+    lineh("efer", rdmsr(0xC0000080) & 0xD01)
+    line("if", (fl >> 9) & 1)
+    line("rsp_mod16", rsp & 15)
+    uint64 sidt_at = OVMF_IDT
+    asm { "sidt [rax]" } in(sidt_at -> rax)
+    idt_init()
+    idt_set_handler(0x40, fn_addr("ss_stub"))
+    idt_load()
+    uint64 back_at = IDT_BACK
+    asm { "sidt [rax]" } in(back_at -> rax)
+    line("sidt_reads_back", load16(IDT_BACK) == 4095 && load64(IDT_BACK + 2) == idt_table)
+    asm { "int 0x40" }
+    lidt(OVMF_IDT)
+    lineh("ss_in_handler", ss_seen)
+    line("image_nonzero", image != 0)
+    // where the firmware put the System Table and the app's stack: exact,
+    // since each machine is deterministic about both (phase 2, Task 4)
+    lineh("st_addr", st)
+    lineh("rsp_in_main", rsp)
+
+    // --- the System Table ------------------------------------------------------
+    lineh("st_sig", load64(st))
+    lineh("st_rev", load32(st + 8))
+    line("st_hdr_size", load32(st + 12))
+    uint64 bs = st_bs(st)
+    uint64 rt = st_rt(st)
+    lineh("bs_sig", load64(bs))
+    lineh("bs_rev", load32(bs + 8))
+    line("bs_hdr_size", load32(bs + 12))
+    lineh("rt_sig", load64(rt))
+    line("conout_nonzero", st_conout(st) != 0)
+    uint64 n = st_ncfg(st)
+    line("ncfg", n)
+    uint64 i = 0
+    while i < n {
+        wrs("cfg")  wrd(i)  wr(61)  wrguid(st_cfg(st) + i * 24)  wr(10)
+        i = i + 1
+    }
+
+    // --- ACPI --------------------------------------------------------------------
+    uint64 rsdp = cfg_find(st, GUID_ACPI20_LO, GUID_ACPI20_HI)
+    line("rsdp_found", rsdp != 0)
+    uint64 pm1a = 0x604
+    if rsdp != 0 {
+        line("rsdp_rev", load8(rsdp + 15))
+        uint64 x = load64(rsdp + 24)
+        uint64 xn = (load32(x + 4) - 36) / 8
+        line("xsdt_n", xn)
+        i = 0
+        uint64 facp = 0
+        uint64 madt = 0
+        uint64 mcfg = 0
+        uint64 hpet = 0
+        while i < xn {
+            uint64 t = load64(x + 36 + i * 8)
+            wrs("xsdt")  wrd(i)  wr(61)  sig4(t)  wr(32)  wrd(load32(t + 4))  wr(32)  wrd(load8(t + 8))  wr(10)
+            if load32(t) == 0x50434146 { facp = t }
+            if load32(t) == 0x43495041 { madt = t }
+            if load32(t) == 0x4746434D { mcfg = t }
+            if load32(t) == 0x54455048 { hpet = t }
+            i = i + 1
+        }
+        if facp != 0 {
+            lineh("facp_flags", load32(facp + 112))
+            lineh("facp_pm_tmr", load32(facp + 76))
+            lineh("facp_pm1a_cnt", load32(facp + 64))
+            lineh("facp_boot_arch", load16(facp + 109))
+            lineh("facp_x_pm_tmr", load64(facp + 212))
+            pm1a = load32(facp + 64)
+        }
+        if madt != 0 { wrs("madt=")  wrbytes(madt, load32(madt + 4))  wr(10) }
+        if mcfg != 0 { lineh("mcfg_base", load64(mcfg + 44))  line("mcfg_bus_end", load8(mcfg + 55)) }
+        if hpet != 0 {
+            uint64 hb = load64(hpet + 44)
+            lineh("hpet_base", hb)
+            // the registers ApexRift's clock reads: capabilities, the general
+            // configuration, the main counter (twice: whether it runs)
+            lineh("hpet_gcap", load64(hb))
+            lineh("hpet_conf", load64(hb + 0x10))
+            uint64 c0 = load64(hb + 0xF0)
+            uint64 k = 0
+            while k < 100000 { k = k + 1 }
+            uint64 c1 = load64(hb + 0xF0)
+            line("hpet_counting", c1 != c0)
+            if c1 == c0 { lineh("hpet_counter", c0) }
+        }
+    }
+
+    // --- SMBIOS 3 ----------------------------------------------------------------
+    uint64 sm = cfg_find(st, GUID_SMBIOS3_LO, GUID_SMBIOS3_HI)
+    line("smbios3", sm != 0)
+    if sm != 0 {
+        line("smbios_major", load8(sm + 7))
+        line("smbios_minor", load8(sm + 8))
+        uint64 p = load64(sm + 16)
+        uint64 end = p + load32(sm + 12)
+        wrs("smbios_types=")
+        uint64 guard = 0
+        while p < end && guard < 256 {
+            uint64 ty = load8(p)
+            wrd(ty)  wr(44)
+            if ty == 127 { p = end }
+            else {
+                uint64 q = p + load8(p + 1)
+                while load8(q) != 0 || load8(q + 1) != 0 { q = q + 1 }
+                p = q + 2
+            }
+            guard = guard + 1
+        }
+        wr(10)
+    }
+
+    // --- the platform: the APIC, PAT, CMOS, fw_cfg, PCI bus 0 ---------------------
+    lineh("apic_base", rdmsr(0x1B))
+    lineh("svr", load32(0xFEE000F0))
+    lineh("lint0", load32(0xFEE00350))
+    lineh("lint1", load32(0xFEE00360))
+    lineh("lvt_timer", load32(0xFEE00320))
+    lineh("tpr", load32(0xFEE00080))
+    lineh("pat", rdmsr(0x277))
+    lineh("cmos15", cmos(0x15))
+    lineh("cmos16", cmos(0x16))
+    lineh("cmos17", cmos(0x17))
+    lineh("cmos18", cmos(0x18))
+    lineh("cmos30", cmos(0x30))
+    lineh("cmos31", cmos(0x31))
+    lineh("cmos34", cmos(0x34))
+    lineh("cmos35", cmos(0x35))
+    lineh("cmos5b", cmos(0x5B))
+    lineh("cmos5c", cmos(0x5C))
+    lineh("cmos5d", cmos(0x5D))
+    outw(0x510, 0)
+    uint64 sg = inb(0x511) | (inb(0x511) << 8) | (inb(0x511) << 16) | (inb(0x511) << 24)
+    lineh("fwcfg_sig", sg)
+    outw(0x510, 3)
+    uint64 ram = 0
+    i = 0
+    while i < 8 { ram = ram | (inb(0x511) << (i * 8))  i = i + 1 }
+    lineh("fwcfg_ram", ram)
+    uint64 dev = 0
+    while dev < 32 {
+        uint64 fun = 0
+        uint64 nfn = 1
+        while fun < nfn {
+            uint64 bdf = (dev << 3) | fun
+            uint64 id = cfg32(bdf, 0)
+            if (id & 0xFFFF) != 0xFFFF {
+                if fun == 0 { if ((cfg32(bdf, 0x0C) >> 23) & 1) != 0 { nfn = 8 } }
+                wrs("pci")  wrhex2(dev)  wr(46)  wrd(fun)  wr(61)
+                wrhex(id)  wr(32)  wrhex(cfg32(bdf, 0x08) >> 8)  wr(32)  wrhex((cfg32(bdf, 0x0C) >> 16) & 0xFF)  wr(10)
+            }
+            fun = fun + 1
+        }
+        dev = dev + 1
+    }
+
+    cpuid_dump()
+    mtrr_dump()
+    wrs("done\n")
+    power_off(pm1a)
+    loop { asm { "hlt" } }
+    return 0
+}

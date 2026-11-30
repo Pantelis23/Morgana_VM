@@ -1,0 +1,36 @@
+# D1 X2a on the laptop under --xhci-ebs=running --xhci-bmecut=quiet, written from
+# boot 5 (COMMAND 0006, USBCMD 0d/09/0d, USBSTS 0, USB Legacy Support BIOS-owned
+# 1 OS-owned 0 next 0x22, USBLEGCTLSTS 0) and the rules: P-015 gives these
+# functions no PCI Express capability (pcie none); CF8 cannot reach AER; pass 2
+# clears COMMAND bit 2 only; then each runs on, its DMA dropped
+---
+reg 0d.command 00000006
+reg 0d.pcie none
+reg 0d.aer not reachable (cf8)
+reg 0d.usbcmd 0000000d
+reg 0d.usbsts 00000000
+reg 0d.legsup 00012201
+reg 0d.legctlsts 00000000
+reg 17.command 00000006
+reg 17.pcie none
+reg 17.aer not reachable (cf8)
+reg 17.usbcmd 00000009
+reg 17.usbsts 00000000
+reg 17.legsup 00012201
+reg 17.legctlsts 00000000
+reg 80.command 00000006
+reg 80.pcie none
+reg 80.aer not reachable (cf8)
+reg 80.usbcmd 0000000d
+reg 80.usbsts 00000000
+reg 80.legsup 00012201
+reg 80.legctlsts 00000000
+reg 0d.after.command 00000002
+reg 0d.after.usbcmd 0000000d
+reg 0d.after.usbsts 00000000
+reg 17.after.command 00000002
+reg 17.after.usbcmd 00000009
+reg 17.after.usbsts 00000000
+reg 80.after.command 00000002
+reg 80.after.usbcmd 0000000d
+reg 80.after.usbsts 00000000

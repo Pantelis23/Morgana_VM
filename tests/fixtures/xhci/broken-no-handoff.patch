@@ -1,0 +1,32 @@
+--- a/core.kr
++++ b/core.kr
+@@ -334,27 +334,8 @@
+     xr_pre = 0
+     xr_caps()
+ 
+-    // THE HANDOFF (§7.1.1; Linux pci-quirks.c's timing, as D1): OS-owned, then
+-    // BIOS-owned clear within 1 s polled every 10 us; on timeout, take it.
+-    if xr_leg != 0 {
+-        uint64 la = xr_bar + xr_leg
+-        uint64 t0 = sh_now_us()
+-        if ((xr_r32(la) >> 16) & 1) != 0 {
+-            xr_w32(la, xr_r32(la) | 0x1000000)
+-            uint64 end = t0 + 1000000
+-            while ((xr_r32(la) >> 16) & 1) != 0 && sh_now_us() < end { sh_usleep(10) }
+-            if ((xr_r32(la) >> 16) & 1) != 0 {
+-                xr_err(475, "handoff timeout")
+-                xr_w32(la, (xr_r32(la) & 0xFFFEFFFF) | 0x1000000)
+-            }
+-        }
+-        // the SMI enables off, the RW1C SMI status bits cleared (§7.1.2)
+-        xr_w32(la + 4, 0xE0000000)
+-        uint64 ms = (sh_now_us() - t0) / 1000
+-        xr_reg("legsup", xr_r32(la))
+-        xr_reg("handoff.ms", (ms / 100) * 100)
+-    }
+-
++    // BROKEN (tests/fixtures/xhci/broken-no-handoff.patch): no USB Legacy
++    // Support handoff -- straight to the halt.
+     // HALT (§4.2, §5.4.1): R/S, INTE, HSEE, EWE clear; HCH within 32 ms (D1 X5).
+     xr_w32(xr_op, xr_cmd() & 0xFFFFFBF2)
+     uint64 end = sh_now_us() + 32000

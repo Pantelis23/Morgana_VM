@@ -1,0 +1,38 @@
+00:00.0 8086:7d1c subsys 12141043 rev 01 class 060000  PCI standard host CPU bridge
+00:01.0 8086:09ab subsys 12141043 rev 00 class 088000  Intel RST VMD Managed Controller 09AB
+00:02.0 8086:7d67 subsys 3e981043 rev 06 class 030000  Intel(R) Graphics
+00:04.0 8086:ad03 subsys 12141043 rev 01 class 118000  Intel(R) Innovation Platform Framework Processor Participant
+00:06.0 8086:ae4d subsys 12141043 rev 10 class 060400  PCI Express Root Port
+00:06.1 8086:7eca subsys 12141043 rev 10 class 060400  PCI Express Root Port
+00:08.0 8086:ae4c subsys 12141043 rev 10 class 088000  Intel(R) GNA Scoring Accelerator module
+00:0a.0 8086:ad0d subsys 12141043 rev 01 class 118000  Intel(R) Platform Monitoring Technology (PMT) Driver
+00:0b.0 8086:ad1d subsys 20bf1043 rev 01 class 120000  Intel(R) AI Boost
+00:0d.0 8086:7ec0 subsys 201f1043 rev 10 class 0c0330  Intel(R) USB 3.20 eXtensible Host Controller - 1.20 (Microsoft)
+00:0e.0 8086:ad0b subsys 12141043 rev 00 class 010400  Intel RST VMD Controller AD0B
+00:14.0 8086:ae7f subsys 12141043 rev 10 class 050000  PCI standard RAM Controller
+00:1f.0 8086:ae10 subsys 12141043 rev 10 class 060100  PCI standard ISA bridge
+00:1f.5 8086:ae23 subsys 12141043 rev 10 class 0c8000  Intel(R) SPI (flash) Controller - AE23
+01:00.0 10de:2c59 subsys 3e981043 rev a1 class 030000  NVIDIA GeForce RTX 5080 Laptop GPU
+01:00.1 10de:22e9 subsys 000010de rev a1 class 040300  High Definition Audio Controller
+02:00.0 8086:5780 subsys 11112222 rev 84 class 060400  PCI Express Upstream Switch Port
+03:00.0 8086:5780 subsys 11112222 rev 84 class 060400  PCI Express Downstream Switch Port
+03:01.0 8086:5780 subsys 11112222 rev 84 class 060400  PCI Express Downstream Switch Port
+03:02.0 8086:5780 subsys 11112222 rev 84 class 060400  PCI Express Downstream Switch Port
+03:03.0 8086:5780 subsys 11112222 rev 84 class 060400  PCI Express Downstream Switch Port
+04:00.0 8086:5781 subsys 00008086 rev 84 class 0c0340  USB4(TM) Host Router (Microsoft)
+06:00.0 8086:5782 subsys 00000000 rev 00 class 0c0330  Intel(R) USB 3.20 eXtensible Host Controller - 1.20 (Microsoft)
+80:14.0 8086:7f6e subsys 201f1043 rev 10 class 0c0330  Intel(R) USB 3.20 eXtensible Host Controller - 1.20 (Microsoft)
+80:14.5 8086:7f2f subsys 12141043 rev 10 class 000000  Error Aggregation Handler (EAH) - 7F2F
+80:15.0 8086:7f4c subsys 12141043 rev 10 class 0c8000  Intel(R) Serial IO I2C Host Controller - 7F4C
+80:16.0 8086:7f68 subsys 12141043 rev 10 class 078000  Intel(R) Management Engine Interface #1
+80:19.0 8086:7f7a subsys 12141043 rev 10 class 0c8000  Intel(R) Serial IO I2C Host Controller - 7F7A
+80:1b.0 8086:7f44 subsys 12141043 rev 10 class 060400  PCI Express Root Port
+80:1c.0 8086:7f3e subsys 12141043 rev 10 class 060400  PCI Express Root Port
+80:1e.0 8086:7f28 subsys 12141043 rev 10 class 078000  Intel(R) Serial IO UART Host Controller - 7F28
+80:1e.2 8086:7f2a subsys 12141043 rev 10 class 0c8000  Intel(R) Serial IO SPI Host Controller - 7F2A
+80:1f.0 8086:7f0c subsys 12141043 rev 10 class 060100  PCI standard ISA bridge
+80:1f.3 8086:7f50 subsys 3f301043 rev 10 class 040100  Intelr Smart Sound Technology BUS
+80:1f.4 8086:7f23 subsys 12141043 rev 10 class 0c0500  Intel(R) Innovation Platform Framework SMBUS Device
+80:1f.5 8086:7f24 subsys 12141043 rev 10 class 0c8000  SPI (flash) Controller - 7F24
+81:00.0 8086:272b subsys 00f48086 rev 1a class 028000  Intel(R) Wi-Fi 7 BE200 320MHz
+82:00.0 10ec:8125 subsys 208f1043 rev 0c class 020000  Realtek PCIe 2.5GbE Family Controller

@@ -1,0 +1,844 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/guest/x86/xhci-ref/core.kr -- Morgana's reference xHCI driver.
+//
+// A TEST INSTRUMENT, NOT A SECOND D1. It brings up one boot keyboard on one xHCI and prints
+// every register it reads, every event and every descriptor, one fact per
+// line, in the form the user set:
+//
+//   reg <name> <hex>      evt <type> <slot> <ep> <cc> <param-hex>
+//   desc <type> <hex>     report <hex>     key <qcode>     skip <port> <class>
+//   stage <name> ok       E <code> <words>
+//
+// Addresses never print: a TRB pointer in an event prints as its offset within
+// its ring, a BAR as its type. So two machines that place things differently
+// still print the same transcript.
+//
+// It runs on seven shim functions (mb.kr: multiboot; efi.kr: UEFI):
+//   sh_out sh_cfg_rd sh_cfg_wr sh_alloc sh_usleep sh_now_us sh_mmio
+// and is written from the xHCI 1.2 specification (Intel, 2019), section by
+// section as cited -- NOT from src/morgana-xhci.kr, so the model and this
+// driver cannot share one author's misreading unseen.
+
+// --- printing -------------------------------------------------------------------
+fn xr_s(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { sh_out(load8(s + i))  i = i + 1 }
+}
+fn xr_hd(uint64 d) { if d < 10 { sh_out(48 + d) } else { sh_out(87 + d) } }
+// v as exactly `digits` hex digits
+fn xr_hx(uint64 v, uint64 digits) {
+    uint64 i = digits
+    while i > 0 { i = i - 1  xr_hd((v >> (i * 4)) & 15) }
+}
+// v in hex, no leading zeros
+fn xr_h(uint64 v) {
+    uint64 sh = 60
+    uint64 started = 0
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 { started = 1 }
+        if sh == 0 { started = 1 }
+        if started != 0 { xr_hd(d) }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+static u8[24] xr_db
+fn xr_d(uint64 v) {
+    uint64 i = 24
+    if v == 0 { i = i - 1  store8(xr_db + i, 48) }
+    while v != 0 { i = i - 1  store8(xr_db + i, 48 + (v % 10))  v = v / 10 }
+    while i < 24 { sh_out(load8(xr_db + i))  i = i + 1 }
+}
+static uint64 xr_pre = 0                       // 1 while xr_snapshot prints
+fn xr_reg(uint64 name, uint64 v) {
+    xr_s("reg ")
+    if xr_pre != 0 { xr_s("pre.") }
+    xr_s(name)  sh_out(32)  xr_hx(v, 8)  sh_out(10)
+}
+// reg <name><n> <v>: a numbered register (portsc.4, xecp.02@8000)
+fn xr_regn(uint64 name, uint64 n, uint64 v) {
+    xr_s("reg ")
+    if xr_pre != 0 { xr_s("pre.") }
+    xr_s(name)  xr_d(n)  sh_out(32)  xr_hx(v, 8)  sh_out(10)
+}
+fn xr_err(uint64 code, uint64 words) -> uint64 {
+    xr_s("E ")  xr_d(code)  sh_out(32)  xr_s(words)  sh_out(10)
+    return code
+}
+// E 502 cc <cc>: an unexpected completion code (§6.4.5)
+fn xr_errcc(uint64 cc) -> uint64 {
+    xr_s("E 502 cc ")  xr_hx(cc, 2)  sh_out(10)
+    return 502
+}
+
+// --- the controller's registers -------------------------------------------------
+static uint64 xr_bdf = 0
+static uint64 xr_bar = 0                      // BAR0: capability registers
+static uint64 xr_op = 0                       // operational: BAR0 + CAPLENGTH (§5.4)
+static uint64 xr_rt = 0                       // runtime: BAR0 + RTSOFF (§5.5)
+static uint64 xr_dbr = 0                      // doorbells: BAR0 + DBOFF (§5.6)
+static uint64 xr_hcs1 = 0
+static uint64 xr_hcs2 = 0
+static uint64 xr_hcc1 = 0
+static uint64 xr_ctx = 32                     // context size: 64 when HCCPARAMS1.CSZ (§5.3.6, §6.2)
+static uint64 xr_leg = 0                      // the USB Legacy Support capability's offset, or 0 (§7.1)
+
+fn xr_r32(uint64 a) -> uint64 { return load32(a) & 0xFFFFFFFF }
+fn xr_w32(uint64 a, uint64 v) { store32(a, v & 0xFFFFFFFF) }
+// 64-bit registers as two dwords, low first (§5.1: either is allowed; this is
+// what a 32-bit-only driver does, and the stricter case for a model)
+fn xr_w64(uint64 a, uint64 v) { xr_w32(a, v)  xr_w32(a + 4, v >> 32) }
+
+fn xr_cmd() -> uint64 { return xr_r32(xr_op) }
+fn xr_sts() -> uint64 { return xr_r32(xr_op + 4) }
+
+// USBSTS bits (§5.4.2) and USBCMD bits (§5.4.1)
+static uint64 XR_HCH = 1
+static uint64 XR_CNR = 0x800
+static uint64 XR_HCE = 0x1000
+static uint64 XR_RS = 1
+static uint64 XR_HCRST = 2
+
+// --- finding it ---------------------------------------------------------------------
+// The xHCI to drive: of every class 0c/03/30 function on every bus (PCI 3.0
+// §6.2.1; xHCI §5.2.1), the one with the most root ports (HCSPARAMS1[31:24],
+// a capability read, harmless on a controller the firmware owns). QEMU has
+// one; the laptop has three, and the PCH's 80:14.0 (26 ports) is the one with
+// the keyboard -- the controller D1 chooses.
+static uint64 xr_found = 0
+fn xr_bar_of(uint64 bdf) -> uint64 {
+    uint64 b = sh_cfg_rd(bdf, 0x10, 4)
+    uint64 a = b & 0xFFFFFFF0
+    if ((b >> 1) & 3) == 2 { a = a | (sh_cfg_rd(bdf, 0x14, 4) << 32) }
+    return a
+}
+fn xr_find() -> uint64 {
+    if xr_found != 0 { return 1 }
+    uint64 best = 0
+    uint64 bus = 0
+    while bus < 256 {
+        uint64 d = 0
+        while d < 32 {
+            uint64 f = 0
+            uint64 nf = 1
+            while f < nf {
+                uint64 bdf = (bus << 8) | (d << 3) | f
+                if sh_cfg_rd(bdf, 0, 2) != 0xFFFF {
+                    if f == 0 && (sh_cfg_rd(bdf, 0x0E, 1) & 0x80) != 0 { nf = 8 }
+                    if (sh_cfg_rd(bdf, 8, 4) >> 8) == 0x0C0330 {
+                        uint64 a = xr_bar_of(bdf)
+                        sh_mmio(a, 0x10000)
+                        uint64 np = (xr_r32(a + 4) >> 24) & 0xFF
+                        if np > best { best = np  xr_bdf = bdf  xr_bar = a }
+                    }
+                }
+                f = f + 1
+            }
+            d = d + 1
+        }
+        bus = bus + 1
+    }
+    if best == 0 { return 0 }
+    xr_found = 1
+    return 1
+}
+
+// The capability registers (§5.3) and the extended capabilities (§7).
+fn xr_caps() {
+    uint64 c0 = xr_r32(xr_bar)
+    xr_reg("cap0", c0)
+    xr_hcs1 = xr_r32(xr_bar + 4)
+    xr_hcs2 = xr_r32(xr_bar + 8)
+    xr_reg("hcsparams1", xr_hcs1)
+    xr_reg("hcsparams2", xr_hcs2)
+    xr_reg("hcsparams3", xr_r32(xr_bar + 0xC))
+    xr_hcc1 = xr_r32(xr_bar + 0x10)
+    xr_reg("hccparams1", xr_hcc1)
+    xr_reg("dboff", xr_r32(xr_bar + 0x14))
+    xr_reg("rtsoff", xr_r32(xr_bar + 0x18))
+    xr_reg("hccparams2", xr_r32(xr_bar + 0x1C))
+    xr_op = xr_bar + (c0 & 0xFF)
+    xr_rt = xr_bar + (xr_r32(xr_bar + 0x18) & 0xFFFFFFE0)
+    xr_dbr = xr_bar + (xr_r32(xr_bar + 0x14) & 0xFFFFFFFC)
+    xr_ctx = 32
+    if ((xr_hcc1 >> 2) & 1) != 0 { xr_ctx = 64 }
+    // xECP (§7): HCCPARAMS1[31:16] in dwords; each capability's next pointer
+    // [15:8] in dwords; 0 ends the list. Bounded at 64 entries.
+    xr_leg = 0
+    uint64 off = ((xr_hcc1 >> 16) & 0xFFFF) * 4
+    uint64 guard = 0
+    while off != 0 && guard < 64 {
+        uint64 d0 = xr_r32(xr_bar + off)
+        uint64 id = d0 & 0xFF
+        xr_s("reg ")
+        if xr_pre != 0 { xr_s("pre.") }
+        xr_s("xecp.")  xr_hx(id, 2)  sh_out(64)  xr_h(off)  sh_out(32)  xr_hx(d0, 8)  sh_out(10)
+        if id == 1 {
+            xr_leg = off
+            xr_reg("legsup", d0)
+            xr_reg("legctlsts", xr_r32(xr_bar + off + 4))
+        }
+        if id == 2 {
+            // Supported Protocol (§7.2): dwords 1-3, then PSIC PSI dwords
+            uint64 major = (d0 >> 24) & 0xFF
+            uint64 d2 = xr_r32(xr_bar + off + 8)
+            xr_regn("proto.", major, d0)
+            xr_regn("proto.name.", major, xr_r32(xr_bar + off + 4))
+            xr_regn("proto.ports.", major, d2)
+            xr_regn("proto.slot.", major, xr_r32(xr_bar + off + 12))
+            xr_proto_keep(major, off)
+            uint64 psic = (d2 >> 28) & 15
+            uint64 k = 0
+            while k < psic {
+                xr_s("reg ")
+                if xr_pre != 0 { xr_s("pre.") }
+                xr_s("psi.")  xr_d(major)  sh_out(46)  xr_d(k)  sh_out(32)
+                xr_hx(xr_r32(xr_bar + off + 16 + k * 4), 8)  sh_out(10)
+                k = k + 1
+            }
+        }
+        uint64 nx = (d0 >> 8) & 0xFF
+        if nx == 0 { off = 0 } else { off = off + nx * 4 }
+        guard = guard + 1
+    }
+    if xr_leg == 0 {
+        xr_s("reg ")
+        if xr_pre != 0 { xr_s("pre.") }
+        xr_s("legsup absent\n")
+    }
+}
+
+// READS ONLY: what the controller holds before this driver touches it. On UEFI
+// this runs before ExitBootServices, so it is what the firmware left (the
+// point-1 diff against the laptop's boot 5); every line is `pre.`.
+fn xr_snapshot() {
+    if xr_find() == 0 { return }
+    xr_pre = 1
+    xr_caps()
+    xr_reg("usbcmd", xr_cmd())
+    xr_reg("usbsts", xr_sts())
+    xr_reg("config", xr_r32(xr_op + 0x38))
+    uint64 n = (xr_hcs1 >> 24) & 0xFF
+    uint64 p = 1
+    while p <= n {
+        xr_regn("portsc.", p, xr_r32(xr_op + 0x400 + (p - 1) * 0x10))
+        p = p + 1
+    }
+    xr_pre = 0
+}
+
+// --- the rings -------------------------------------------------------------------------
+// A TRB is 16 bytes: parameter (8), status (4), control (4); control bit 0 is
+// the cycle bit and [15:10] the type (§4.11.1, §6.4).
+static uint64 XR_RING = 16                    // TRBs a ring holds, the Link TRB last
+static uint64 xr_dcbaa = 0
+static uint64 xr_cr = 0                       // the command ring
+static uint64 xr_cr_i = 0
+static uint64 xr_cr_c = 1                     // its producer cycle state
+static uint64 xr_er = 0                       // the event ring's one segment
+static uint64 xr_er_i = 0
+static uint64 xr_er_c = 1                     // its consumer cycle state (§4.9.4)
+static uint64 xr_erst = 0
+
+// Write one TRB at a producer ring's enqueue, wrapping through the Link TRB
+// with Toggle Cycle (§4.9.2, §6.4.4.1). Returns the TRB's index.
+fn xr_put(uint64 ring, uint64 idx, uint64 cyc, uint64 p, uint64 st, uint64 ctl) {
+    uint64 t = ring + idx * 16
+    store64(t, p)
+    xr_w32(t + 8, st)
+    xr_w32(t + 12, (ctl & 0xFFFFFFFE) | cyc)
+}
+fn xr_link(uint64 ring, uint64 cyc) {
+    // type 6, Toggle Cycle (bit 1)
+    xr_put(ring, XR_RING - 1, cyc, ring, 0, (6 << 10) | 2)
+}
+static uint64 xr_last_cmd = 0                 // offset of the last command TRB
+fn xr_cmd_put(uint64 p, uint64 st, uint64 ctl) {
+    xr_put(xr_cr, xr_cr_i, xr_cr_c, p, st, ctl)
+    xr_last_cmd = xr_cr_i * 16
+    xr_cr_i = xr_cr_i + 1
+    if xr_cr_i == XR_RING - 1 {
+        xr_link(xr_cr, xr_cr_c)
+        xr_cr_i = 0
+        xr_cr_c = xr_cr_c ^ 1
+    }
+}
+
+// --- events ------------------------------------------------------------------------------
+static uint64 xr_ev_p = 0                     // the last event: parameter, status, control
+static uint64 xr_ev_s = 0
+static uint64 xr_ev_c = 0
+static u64[32] xr_psc                         // ports a Port Status Change named, this stage
+fn xr_ev_type() -> uint64 { return (xr_ev_c >> 10) & 63 }
+fn xr_ev_cc() -> uint64 { return (xr_ev_s >> 24) & 0xFF }
+
+// Take one event if there is one (§4.9.4): 1 taken, 0 none. ERDP advances with
+// EHB written 1 to clear (§5.5.2.3.3).
+fn xr_ev_take() -> uint64 {
+    uint64 t = xr_er + xr_er_i * 16
+    uint64 c = xr_r32(t + 12)
+    if (c & 1) != xr_er_c { return 0 }
+    xr_ev_p = load64(t)
+    xr_ev_s = xr_r32(t + 8)
+    xr_ev_c = c
+    xr_er_i = xr_er_i + 1
+    if xr_er_i == XR_RING { xr_er_i = 0  xr_er_c = xr_er_c ^ 1 }
+    xr_w64(xr_rt + 0x38, (xr_er + xr_er_i * 16) | 8)
+    return 1
+}
+// Wait up to `ms` for an event of type `want` (Port Status Change events met
+// on the way are acknowledged and their ports remembered, never printed in
+// arrival order). 1 found, 0 timed out.
+fn xr_ev_wait(uint64 want, uint64 ms) -> uint64 {
+    uint64 end = sh_now_us() + ms * 1000
+    while sh_now_us() < end {
+        if xr_ev_take() != 0 {
+            if xr_ev_type() == want { return 1 }
+            if xr_ev_type() == 34 {
+                uint64 port = (xr_ev_p >> 24) & 0xFF
+                if port < 32 { xr_psc[port] = 1 }
+            }
+        }
+    }
+    return 0
+}
+fn xr_psc_line() {
+    xr_s("evt psc ports")
+    uint64 p = 0
+    while p < 32 {
+        if xr_psc[p] != 0 { sh_out(32)  xr_d(p)  xr_psc[p] = 0 }
+        p = p + 1
+    }
+    sh_out(10)
+}
+
+// One command: put it, ring doorbell 0 (§5.6), wait for its Command
+// Completion Event (§6.4.2.2), print it. Returns the completion code, or 0 on
+// a timeout (E500 printed).
+fn xr_command(uint64 p, uint64 st, uint64 ctl) -> uint64 {
+    xr_cmd_put(p, st, ctl)
+    xr_w32(xr_dbr, 0)
+    if xr_ev_wait(33, 100) == 0 { xr_err(500, "command timeout")  return 0 }
+    xr_s("evt cmd ")  xr_d((xr_ev_c >> 24) & 0xFF)  xr_s(" 0 ")  xr_hx(xr_ev_cc(), 2)
+    sh_out(32)  xr_h(xr_ev_p - xr_cr)  sh_out(10)
+    return xr_ev_cc()
+}
+
+// --- stage 1: the controller ---------------------------------------------------------------
+fn xr_stage1() -> uint64 {
+    if xr_find() == 0 { return xr_err(503, "no xHCI") }
+    xr_reg("pci.id", sh_cfg_rd(xr_bdf, 0, 4))
+    xr_reg("pci.class", sh_cfg_rd(xr_bdf, 8, 4) >> 8)
+    xr_reg("pci.bar0.type", sh_cfg_rd(xr_bdf, 0x10, 4) & 0xF)
+    sh_cfg_wr(xr_bdf, 4, 2, sh_cfg_rd(xr_bdf, 4, 2) | 6)        // MEM, BME
+    xr_pre = 0
+    xr_caps()
+
+    // THE HANDOFF (§7.1.1; Linux pci-quirks.c's timing, as D1): OS-owned, then
+    // BIOS-owned clear within 1 s polled every 10 us; on timeout, take it.
+    if xr_leg != 0 {
+        uint64 la = xr_bar + xr_leg
+        uint64 t0 = sh_now_us()
+        if ((xr_r32(la) >> 16) & 1) != 0 {
+            xr_w32(la, xr_r32(la) | 0x1000000)
+            uint64 end = t0 + 1000000
+            while ((xr_r32(la) >> 16) & 1) != 0 && sh_now_us() < end { sh_usleep(10) }
+            if ((xr_r32(la) >> 16) & 1) != 0 {
+                xr_err(475, "handoff timeout")
+                xr_w32(la, (xr_r32(la) & 0xFFFEFFFF) | 0x1000000)
+            }
+        }
+        // the SMI enables off, the RW1C SMI status bits cleared (§7.1.2)
+        xr_w32(la + 4, 0xE0000000)
+        uint64 ms = (sh_now_us() - t0) / 1000
+        xr_reg("legsup", xr_r32(la))
+        xr_reg("handoff.ms", (ms / 100) * 100)
+    }
+
+    // HALT (§4.2, §5.4.1): R/S, INTE, HSEE, EWE clear; HCH within 32 ms (D1 X5).
+    xr_w32(xr_op, xr_cmd() & 0xFFFFFBF2)
+    uint64 end = sh_now_us() + 32000
+    while (xr_sts() & XR_HCH) == 0 && sh_now_us() < end { }
+    if (xr_sts() & XR_HCH) == 0 { xr_reg("usbsts", xr_sts())  return xr_err(476, "halt timeout") }
+
+    // RESET (§4.22.1): HCRST, then HCRST and CNR clear within 1 s.
+    xr_w32(xr_op, XR_HCRST)
+    end = sh_now_us() + 1000000
+    while ((xr_cmd() & XR_HCRST) != 0 || (xr_sts() & XR_CNR) != 0) && sh_now_us() < end { }
+    if (xr_cmd() & XR_HCRST) != 0 || (xr_sts() & XR_CNR) != 0 { return xr_err(477, "reset timeout") }
+
+    // CONFIG.MaxSlotsEn = 8 (§5.4.7)
+    xr_w32(xr_op + 0x38, 8)
+
+    // DCBAA (§6.1): 256 entries' room, 64-byte aligned; entry 0 is the
+    // scratchpad array when MaxScratchpadBufs > 0 (§4.20): every buffer its own
+    // PAGESIZE page, every entry non-zero.
+    xr_dcbaa = sh_alloc(2048, 64, 0)
+    uint64 nsp = (((xr_hcs2 >> 21) & 31) << 5) | ((xr_hcs2 >> 27) & 31)
+    xr_reg("scratchpad", nsp)
+    if nsp != 0 {
+        uint64 pg = (xr_r32(xr_op + 8) & 0xFFFF) << 12
+        uint64 arr = sh_alloc(nsp * 8, 64, 0)
+        uint64 i = 0
+        while i < nsp { store64(arr + i * 8, sh_alloc(pg, pg, 0))  i = i + 1 }
+        store64(xr_dcbaa, arr)
+    }
+    xr_w64(xr_op + 0x30, xr_dcbaa)
+
+    // THE COMMAND RING (§4.9.3): CRCR = ring | RCS 1.
+    xr_cr = sh_alloc(XR_RING * 16, 64, 0)
+    xr_cr_i = 0
+    xr_cr_c = 1
+    xr_w64(xr_op + 0x18, xr_cr | 1)
+
+    // THE EVENT RING (§4.9.4, §6.5): one segment of 16, ERSTSZ, ERDP, then
+    // ERSTBA last; interrupter 0 polled (IMAN.IE 0).
+    xr_er = sh_alloc(XR_RING * 16, 64, 1)
+    xr_erst = sh_alloc(64, 64, 0)
+    store64(xr_erst, xr_er)
+    xr_w32(xr_erst + 8, XR_RING)
+    xr_er_i = 0
+    xr_er_c = 1
+    xr_w32(xr_rt + 0x20, 0)
+    xr_w32(xr_rt + 0x28, 1)
+    xr_w64(xr_rt + 0x38, xr_er)
+    xr_w64(xr_rt + 0x30, xr_erst)
+    if (xr_er >> 32) != 0 { xr_reg("ring.high", 1) }
+
+    // RUN (§4.2): R/S, then HCH clear within 32 ms.
+    xr_w32(xr_op, XR_RS)
+    end = sh_now_us() + 32000
+    while (xr_sts() & XR_HCH) != 0 && sh_now_us() < end { }
+    if (xr_sts() & XR_HCH) != 0 { xr_reg("usbsts", xr_sts())  return xr_err(476, "run timeout") }
+
+    // A No Op (§4.6.2): type 23.
+    uint64 cc = xr_command(0, 0, 23 << 10)
+    if cc == 0 { return 500 }
+    if cc != 1 { return xr_errcc(cc) }
+    xr_psc_line()
+    xr_s("stage controller ok\n")
+    return 0
+}
+
+
+// --- the ports' protocols (§7.2), kept from the xECP walk ----------------------------
+static u64[2] xr_pr_off                       // [0] USB2, [1] USB3: first port, count, PSIC, slot type
+static u64[2] xr_pr_cnt
+static u64[2] xr_pr_psic
+static u64[2] xr_pr_slot
+static u64[32] xr_pr_psi                       // [k*16 + i]: protocol k's PSI dwords
+fn xr_proto_keep(uint64 major, uint64 off) {
+    uint64 k = 0
+    if major == 3 { k = 1 }
+    uint64 d2 = xr_r32(xr_bar + off + 8)
+    xr_pr_off[k] = d2 & 0xFF
+    xr_pr_cnt[k] = (d2 >> 8) & 0xFF
+    xr_pr_psic[k] = (d2 >> 28) & 15
+    xr_pr_slot[k] = xr_r32(xr_bar + off + 12) & 31
+    uint64 i = 0
+    while i < xr_pr_psic[k] && i < 16 { xr_pr_psi[k * 16 + i] = xr_r32(xr_bar + off + 16 + i * 4)  i = i + 1 }
+}
+// The protocol a port belongs to: 0 USB2, 1 USB3, 2 none.
+fn xr_port_proto(uint64 p) -> uint64 {
+    uint64 k = 0
+    while k < 2 {
+        if xr_pr_cnt[k] != 0 && p >= xr_pr_off[k] && p < xr_pr_off[k] + xr_pr_cnt[k] { return k }
+        k = k + 1
+    }
+    return 2
+}
+// A port's speed from its Port Speed ID (§7.2.1, §7.2.2.1): through the
+// protocol's PSI dwords when PSIC > 0 -- the bit rate is PSIM * 1000^PSIE --
+// else the default IDs (§7.2.2.1.1: 1 FS, 2 LS, 3 HS, 4 SS). 1 FS, 2 LS, 3 HS,
+// 4 SS; 0 an ID the table lacks.
+fn xr_speed(uint64 k, uint64 psiv) -> uint64 {
+    if xr_pr_psic[k] == 0 {
+        if psiv >= 1 && psiv <= 4 { return psiv }
+        return 0
+    }
+    uint64 i = 0
+    while i < xr_pr_psic[k] {
+        uint64 d = xr_pr_psi[k * 16 + i]
+        if (d & 15) == psiv {
+            uint64 e = (d >> 4) & 3
+            uint64 bps = (d >> 16) & 0xFFFF
+            while e > 0 { bps = bps * 1000  e = e - 1 }
+            if bps <= 1500000 { return 2 }
+            if bps <= 12000000 { return 1 }
+            if bps <= 480000000 { return 3 }
+            return 4
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// --- a device ------------------------------------------------------------------------
+static uint64 xr_slot = 0
+static uint64 xr_port = 0
+static uint64 xr_psiv = 0
+static uint64 xr_mps0 = 0
+static uint64 xr_in = 0                       // the input context
+static uint64 xr_out = 0                      // the output device context
+static uint64 xr_ep0 = 0                      // EP0's transfer ring
+static uint64 xr_ep0_i = 0
+static uint64 xr_ep0_c = 1
+static uint64 xr_buf = 0                      // 4 KiB for control data
+// the keyboard, once found
+static uint64 xr_kslot = 0
+static uint64 xr_kport = 0
+static uint64 xr_kif = 0                      // its boot interface number
+static uint64 xr_kep = 0                      // its interrupt-IN endpoint descriptor's fields
+static uint64 xr_kmps = 0
+static uint64 xr_kival = 0
+static uint64 xr_kcfg = 0                     // bConfigurationValue
+static uint64 xr_kspeed = 0
+static uint64 xr_kin = 0                      // its contexts and EP0 ring, kept while
+static uint64 xr_kout = 0                     // later ports are enumerated
+static uint64 xr_kep0 = 0
+static uint64 xr_kep0_i = 0
+static uint64 xr_kep0_c = 0
+static uint64 xr_kmps0 = 0
+static uint64 xr_kpsiv = 0
+// Make the keyboard the current device again.
+fn xr_kbd_current() {
+    xr_slot = xr_kslot  xr_port = xr_kport  xr_in = xr_kin  xr_out = xr_kout
+    xr_ep0 = xr_kep0  xr_ep0_i = xr_kep0_i  xr_ep0_c = xr_kep0_c
+    xr_mps0 = xr_kmps0  xr_psiv = xr_kpsiv
+}
+
+fn xr_ctxp(uint64 base, uint64 i) -> uint64 { return base + i * xr_ctx }
+
+// The input context for Address Device (§4.3.3, §6.2.2, §6.2.3, §6.2.5): the
+// Input Control Context adds A0 (slot) and A1 (EP0); the Slot Context carries
+// route string 0, the speed (the PSIV), one context entry and the root port;
+// EP0 is a Control endpoint (type 4), CErr 3, MPS0, its ring with DCS 1.
+fn xr_in_build(uint64 adds) {
+    uint64 i = 0
+    while i < 33 * xr_ctx { store8(xr_in + i, 0)  i = i + 1 }
+    xr_w32(xr_in + 4, adds)
+    uint64 s = xr_ctxp(xr_in, 1)
+    xr_w32(s, (1 << 27) | (xr_psiv << 20))
+    xr_w32(s + 4, xr_port << 16)
+    uint64 e = xr_ctxp(xr_in, 2)
+    xr_w32(e + 4, (xr_mps0 << 16) | (4 << 3) | (3 << 1))
+    xr_w64(e + 8, xr_ep0 | 1)
+    xr_w32(e + 16, 8)
+}
+
+static uint64 xr_ev_trb = 0                   // the last event's TRB pointer
+// One control transfer on EP0 (§4.11.2.2): Setup (IDT, TRT), an optional Data
+// stage (ISP, so a short one posts its own event), Status with IOC. Waits for
+// the Status stage's event; prints every Transfer Event. Returns bytes moved,
+// or 0x10000 + the E code printed on failure.
+fn xr_ep0_put(uint64 p, uint64 st, uint64 ctl) -> uint64 {
+    uint64 tp = xr_ep0 + xr_ep0_i * 16
+    xr_put(xr_ep0, xr_ep0_i, xr_ep0_c, p, st, ctl)
+    xr_ep0_i = xr_ep0_i + 1
+    if xr_ep0_i == XR_RING - 1 { xr_link(xr_ep0, xr_ep0_c)  xr_ep0_i = 0  xr_ep0_c = xr_ep0_c ^ 1 }
+    return tp
+}
+// evt xfer <slot> <dci> <cc> <the TRB's offset in `ring`>
+fn xr_xfer_line(uint64 ring) {
+    xr_s("evt xfer ")  xr_d((xr_ev_c >> 24) & 0xFF)  sh_out(32)  xr_d((xr_ev_c >> 16) & 31)
+    sh_out(32)  xr_hx(xr_ev_cc(), 2)  sh_out(32)  xr_h(xr_ev_p - ring)  sh_out(10)
+}
+// A STALL on EP0 (§4.8.3: Stall Error, cc 6, halts the endpoint): Reset
+// Endpoint (§4.6.8, type 14) takes it Halted -> Stopped; Set TR Dequeue
+// Pointer (§4.6.10, type 16) moves its dequeue past the stalled TD, to the
+// next free TRB with the ring's current cycle as DCS; the next doorbell runs
+// it again. The request is then retried, once.
+static uint64 xr_retrying = 0
+fn xr_ep0_recover() -> uint64 {
+    uint64 cc = xr_command(0, 0, (xr_slot << 24) | (1 << 16) | (14 << 10))
+    if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    cc = xr_command((xr_ep0 + xr_ep0_i * 16) | xr_ep0_c, 0, (xr_slot << 24) | (1 << 16) | (16 << 10))
+    if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    return 0
+}
+fn xr_control(uint64 rt, uint64 req, uint64 val, uint64 idx, uint64 len) -> uint64 {
+    uint64 setup = rt | (req << 8) | (val << 16) | (idx << 32) | (len << 48)
+    uint64 trt = 0
+    if len != 0 { if (rt & 0x80) != 0 { trt = 3 } else { trt = 2 } }
+    xr_ep0_put(setup, 8, (trt << 16) | (2 << 10) | 0x40)
+    if len != 0 {
+        uint64 dir = 0
+        if (rt & 0x80) != 0 { dir = 1 << 16 }
+        xr_ep0_put(xr_buf, len, dir | (3 << 10) | 4)
+    }
+    uint64 sdir = 1 << 16
+    if len != 0 && (rt & 0x80) != 0 { sdir = 0 }
+    uint64 stat = xr_ep0_put(0, 0, sdir | (4 << 10) | 0x20)
+    xr_w32(xr_dbr + xr_slot * 4, 1)
+    uint64 moved = len
+    while 1 == 1 {
+        if xr_ev_wait(32, 500) == 0 { return 0x10000 + xr_err(501, "transfer timeout") }
+        xr_xfer_line(xr_ep0)
+        uint64 cc = xr_ev_cc()
+        if cc == 6 && xr_retrying == 0 {
+            uint64 r = xr_ep0_recover()
+            if r != 0 { return 0x10000 + r }
+            xr_retrying = 1
+            uint64 again = xr_control(rt, req, val, idx, len)
+            xr_retrying = 0
+            return again
+        }
+        if cc == 13 { moved = len - (xr_ev_s & 0xFFFFFF) }
+        else { if cc != 1 { return 0x10000 + xr_errcc(cc) } }
+        if xr_ev_p == stat { return moved }
+    }
+    return moved
+}
+fn xr_desc_line(uint64 name, uint64 n) {
+    xr_s("desc ")  xr_s(name)  sh_out(32)
+    uint64 i = 0
+    while i < n { xr_hx(load8(xr_buf + i), 2)  i = i + 1 }
+    sh_out(10)
+}
+
+// Bring up the device on port p (§4.3.2-4.3.6): reset, Enable Slot, Address
+// Device with BSR 1, the first 8 bytes of the device descriptor, Evaluate
+// Context if MPS0 differs, Address Device, the descriptors. Then look for a
+// boot keyboard (03/01/01). 0 done (keyboard or skip), else an E code.
+fn xr_device(uint64 p) -> uint64 {
+    uint64 pr = xr_op + 0x400 + (p - 1) * 0x10
+    uint64 neutral = xr_r32(pr) & 0x4E00FFE9            // RO and RWS bits only (no RW1C, no PED)
+    xr_w32(pr, neutral | 0x10)                             // PR
+    uint64 end = sh_now_us() + 100000
+    while (xr_r32(pr) & 0x200000) == 0 && sh_now_us() < end { }
+    if (xr_r32(pr) & 0x200000) == 0 { return xr_err(502, "cc 0 port reset timeout") }
+    xr_w32(pr, (xr_r32(pr) & 0x4E00FFE9) | (xr_r32(pr) & 0x00FE0000))
+    uint64 sc = xr_r32(pr)
+    xr_regn("portsc.", p, sc)
+    xr_port = p
+    xr_psiv = (sc >> 10) & 15
+    uint64 sp = xr_speed(xr_port_proto(p), xr_psiv)
+    xr_s("reg speed.")  xr_d(p)  sh_out(32)
+    if sp == 1 { xr_s("fs\n") }
+    if sp == 2 { xr_s("ls\n") }
+    if sp == 3 { xr_s("hs\n") }
+    if sp == 4 { xr_s("ss\n") }
+    if sp == 0 { xr_s("unknown\n")  return xr_err(502, "cc 0 unknown speed id") }
+    xr_mps0 = 8
+    if sp == 3 { xr_mps0 = 64 }
+    if sp == 4 { xr_mps0 = 512 }
+
+    // Enable Slot (§4.6.3): type 9, the protocol's slot type.
+    uint64 cc = xr_command(0, 0, (xr_pr_slot[xr_port_proto(p)] << 16) | (9 << 10))
+    if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    xr_slot = (xr_ev_c >> 24) & 0xFF
+    xr_in = sh_alloc(33 * 64, 64, 0)
+    xr_out = sh_alloc(32 * 64, 64, 0)
+    store64(xr_dcbaa + xr_slot * 8, xr_out)
+    xr_ep0 = sh_alloc(XR_RING * 16, 64, 0)
+    xr_ep0_i = 0
+    xr_ep0_c = 1
+    if xr_buf == 0 { xr_buf = sh_alloc(4096, 4096, 1) }
+
+    // Address Device, BSR 1 (§4.6.5): type 11, bit 9.
+    xr_in_build(3)
+    cc = xr_command(xr_in, 0, (xr_slot << 24) | (11 << 10) | 0x200)
+    if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    uint64 m = xr_control(0x80, 6, 0x100, 0, 8)
+    if m >= 0x10000 { return m - 0x10000 }
+    xr_desc_line("device8", 8)
+    uint64 mps = load8(xr_buf + 7)
+    if mps == 9 { mps = 512 }
+    if mps != xr_mps0 {
+        // Evaluate Context (§4.6.7): type 13, A1 with the new MPS0.
+        xr_mps0 = mps
+        xr_reg("evaluate.mps0", mps)
+        xr_in_build(2)
+        cc = xr_command(xr_in, 0, (xr_slot << 24) | (13 << 10))
+        if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    }
+    // Address Device, BSR 0: SET_ADDRESS goes out (§4.6.5). The EP0 ring
+    // continues where it was (its dequeue is what the input context names
+    // again: rebuild it at the current enqueue).
+    xr_in_build(3)
+    xr_w64(xr_ctxp(xr_in, 2) + 8, (xr_ep0 + xr_ep0_i * 16) | xr_ep0_c)
+    cc = xr_command(xr_in, 0, (xr_slot << 24) | (11 << 10))
+    if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    m = xr_control(0x80, 6, 0x100, 0, 18)
+    if m >= 0x10000 { return m - 0x10000 }
+    xr_desc_line("device", m)
+    // the whole configuration, asked for with wLength 255: a Short Packet is
+    // the expected answer (§4.10.1.1), as real drivers meet it
+    m = xr_control(0x80, 6, 0x200, 0, 255)
+    if m >= 0x10000 { return m - 0x10000 }
+    xr_desc_line("config", m)
+
+    // a boot keyboard: interface 03/01/01 and its first interrupt-IN endpoint
+    uint64 o = 0
+    uint64 inkbd = 0
+    uint64 cls0 = 0xFF
+    uint64 found = 0
+    while o + 2 <= m && load8(xr_buf + o) != 0 {
+        uint64 ty = load8(xr_buf + o + 1)
+        if ty == 2 { xr_kcfg = load8(xr_buf + o + 5) }
+        if ty == 4 {
+            if cls0 == 0xFF { cls0 = load8(xr_buf + o + 5) }
+            inkbd = 0
+            if found == 0 && load8(xr_buf + o + 5) == 3 && load8(xr_buf + o + 6) == 1 && load8(xr_buf + o + 7) == 1 {
+                inkbd = 1
+                xr_kif = load8(xr_buf + o + 2)
+            }
+        }
+        if ty == 5 && inkbd != 0 && (load8(xr_buf + o + 2) & 0x80) != 0 && (load8(xr_buf + o + 3) & 3) == 3 {
+            xr_kep = load8(xr_buf + o + 2)
+            xr_kmps = load16(xr_buf + o + 4) & 0x7FF
+            xr_kival = load8(xr_buf + o + 6)
+            found = 1
+            inkbd = 0
+        }
+        o = o + load8(xr_buf + o)
+    }
+    if found != 0 && xr_kslot == 0 {
+        xr_kslot = xr_slot  xr_kport = p  xr_kspeed = sp
+        xr_kin = xr_in  xr_kout = xr_out  xr_kep0 = xr_ep0  xr_kep0_i = xr_ep0_i  xr_kep0_c = xr_ep0_c
+        xr_kmps0 = xr_mps0  xr_kpsiv = xr_psiv
+        return 0
+    }
+    xr_s("skip ")  xr_d(p)  sh_out(32)  xr_hx(cls0, 2)  sh_out(10)
+    return 0
+}
+
+fn xr_stage2() -> uint64 {
+    uint64 n = (xr_hcs1 >> 24) & 0xFF
+    uint64 p = 1
+    while p <= n {
+        uint64 sc = xr_r32(xr_op + 0x400 + (p - 1) * 0x10)
+        if (sc & 1) != 0 && xr_port_proto(p) == 0 {
+            uint64 r = xr_device(p)
+            if r != 0 { return r }
+        }
+        p = p + 1
+    }
+    xr_psc_line()
+    if xr_kslot == 0 { return xr_err(503, "no keyboard") }
+    xr_s("stage device ok\n")
+    return 0
+}
+
+// --- stage 3: the keyboard ------------------------------------------------------------------
+static uint64 xr_ir = 0                       // the interrupt-IN endpoint's transfer ring
+static uint64 xr_ir_i = 0
+static uint64 xr_ir_c = 1
+static uint64 xr_ibuf = 0                     // 8 bytes for each of its TRBs
+static uint64 xr_kdci = 0
+static u8[8] xr_prev                          // the previous boot report
+
+// The Endpoint Context's Interval (§6.2.3.6): a FS/LS interrupt endpoint's
+// bInterval is in frames (1-255 ms), the field is log2 of it in 125 us units
+// (3..10); HS and SS give bInterval - 1.
+fn xr_interval() -> uint64 {
+    if xr_kspeed == 3 || xr_kspeed == 4 { return xr_kival - 1 }
+    uint64 v = xr_kival * 8
+    uint64 l = 0
+    while v > 1 { v = v >> 1  l = l + 1 }
+    if l < 3 { l = 3 }
+    if l > 10 { l = 10 }
+    return l
+}
+fn xr_ir_put() {
+    uint64 i = xr_ir_i
+    xr_put(xr_ir, i, xr_ir_c, xr_ibuf + i * 8, 8, (1 << 10) | 0x24)       // Normal, ISP, IOC
+    xr_ir_i = xr_ir_i + 1
+    if xr_ir_i == XR_RING - 1 { xr_link(xr_ir, xr_ir_c)  xr_ir_i = 0  xr_ir_c = xr_ir_c ^ 1 }
+}
+// The qcode of a boot keyboard usage (HID Usage Tables §10): letters, digits,
+// Enter, Space -- what keys-hello.txt types; anything else is u<hex>.
+fn xr_qcode(uint64 u) {
+    if u >= 4 && u <= 29 { sh_out(97 + u - 4)  return }
+    if u >= 30 && u <= 38 { sh_out(49 + u - 30)  return }
+    if u == 39 { sh_out(48)  return }
+    if u == 40 { xr_s("ret")  return }
+    if u == 44 { xr_s("spc")  return }
+    sh_out(117)  xr_hx(u, 2)
+}
+fn xr_stage3() -> uint64 {
+    xr_kbd_current()
+    // SET_CONFIGURATION (USB 2.0 §9.4.7)
+    uint64 m = xr_control(0x00, 9, xr_kcfg, 0, 0)
+    if m >= 0x10000 { return m - 0x10000 }
+    // Configure Endpoint (§4.6.6): A0 (the Slot Context's Context Entries now
+    // reach the endpoint) and the endpoint's DCI (2 * number + 1 for IN).
+    xr_kdci = (xr_kep & 15) * 2 + 1
+    xr_ir = sh_alloc(XR_RING * 16, 64, 0)
+    xr_ibuf = sh_alloc(XR_RING * 8, 64, 1)
+    xr_ir_i = 0
+    xr_ir_c = 1
+    uint64 i = 0
+    while i < 33 * xr_ctx { store8(xr_in + i, 0)  i = i + 1 }
+    xr_w32(xr_in + 4, 1 | (1 << xr_kdci))
+    uint64 sl = xr_ctxp(xr_in, 1)
+    xr_w32(sl, (xr_kdci << 27) | (xr_psiv << 20))
+    xr_w32(sl + 4, xr_port << 16)
+    uint64 e = xr_ctxp(xr_in, xr_kdci + 1)
+    xr_w32(e, xr_interval() << 16)
+    xr_w32(e + 4, (xr_kmps << 16) | (7 << 3) | (3 << 1))                 // Interrupt IN, CErr 3
+    xr_w64(e + 8, xr_ir | 1)
+    xr_w32(e + 16, (xr_kmps << 16) | 8)                                    // Max ESIT Payload, Average TRB Length
+    uint64 cc = xr_command(xr_in, 0, (xr_slot << 24) | (12 << 10))
+    if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    // the boot protocol, and reports only on change (HID 1.11 §7.2.6, §7.2.4)
+    m = xr_control(0x21, 0x0B, 0, xr_kif, 0)
+    if m >= 0x10000 { return m - 0x10000 }
+    m = xr_control(0x21, 0x0A, 0, xr_kif, 0)
+    if m >= 0x10000 { return m - 0x10000 }
+    i = 0
+    while i < XR_RING - 1 { xr_ir_put()  i = i + 1 }
+    i = 0
+    while i < 8 { store8(xr_prev + i, 0)  i = i + 1 }
+    xr_w32(xr_dbr + xr_slot * 4, xr_kdci)
+    xr_s("kbd polling\n")
+    uint64 done = 0
+    while done == 0 {
+        if xr_ev_wait(32, 30000) == 0 { return xr_err(504, "key wait timeout") }
+        uint64 ec = xr_ev_cc()
+        if ec != 1 && ec != 13 { return xr_errcc(ec) }
+        uint64 b = xr_ibuf + ((xr_ev_p - xr_ir) / 16) * 8
+        uint64 n = 8 - (xr_ev_s & 0xFFFFFF)
+        xr_s("report ")
+        uint64 k = 0
+        while k < n { xr_hx(load8(b + k), 2)  k = k + 1 }
+        sh_out(10)
+        // each usage newly down, with Shift (either) held
+        k = 2
+        while k < n {
+            uint64 u = load8(b + k)
+            uint64 was = 0
+            uint64 j = 2
+            while j < 8 { if load8(xr_prev + j) == u { was = 1 }  j = j + 1 }
+            if u > 3 && was == 0 {
+                xr_s("key ")
+                if (load8(b) & 0x22) != 0 { xr_s("shift-") }
+                xr_qcode(u)
+                sh_out(10)
+                if u == 40 { done = 1 }
+            }
+            k = k + 1
+        }
+        k = 0
+        while k < 8 { if k < n { store8(xr_prev + k, load8(b + k)) } else { store8(xr_prev + k, 0) }  k = k + 1 }
+        if done == 0 { xr_ir_put()  xr_w32(xr_dbr + xr_slot * 4, xr_kdci) }
+    }
+    // the teardown: Stop Endpoint (§4.6.9), then Reset Device (§4.6.11)
+    cc = xr_command(0, 0, (xr_slot << 24) | (xr_kdci << 16) | (15 << 10))
+    if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    cc = xr_command(0, 0, (xr_slot << 24) | (17 << 10))
+    if cc != 1 { if cc == 0 { return 500 }  return xr_errcc(cc) }
+    xr_psc_line()
+    xr_s("stage keyboard ok\n")
+    return 0
+}
+
+fn xr_run(uint64 last_stage) -> uint64 {
+    uint64 r = xr_stage1()
+    if r != 0 { return r }
+    if last_stage <= 1 { return 0 }
+    r = xr_stage2()
+    if r != 0 { return r }
+    if last_stage <= 2 { return 0 }
+    return xr_stage3()
+}

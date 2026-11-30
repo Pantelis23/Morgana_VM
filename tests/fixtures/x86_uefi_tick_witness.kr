@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_tick_witness.kr — the firmware's LAPIC timer as OVMF leaves it
+// running under an application, and what ExitBootServices does to it.
+// Compared with QEMU+OVMF from `---`.
+//
+// OVMF's timer ticks through OVMF's IDT while the app runs; an app that loads
+// an IDT of its own and enables interrupts takes the ticks itself, because
+// the CPU delivers through whatever IDT is loaded. Both are measured here:
+// the firmware's (IRR clear after a stall that spans several periods, the
+// count reloading) and the app's (its own handler counts them, EOIs, and
+// OVMF's IDT is put back). After a successful ExitBootServices, OVMF has
+// masked the timer and left it counting.
+//
+// Every read the witness makes is printed or compared: krc before KernRift
+// #199 dropped a load whose value was unused.
+
+import "../guest/x86/uefi.kr"
+import "../../ci/.krc/kernrift/std/idt.kr"
+
+static uint64 APIC = 0xFEE00000
+fn apic(uint64 r) -> uint64 { return load32(APIC + r) }
+
+static uint64 ticks = 0
+fn tick_handle() {
+    ticks = ticks + 1
+    store32(APIC + 0xB0, 0)                       // EOI
+}
+@naked
+fn tick_stub() {
+    asm { "push rax" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    tick_handle()
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+
+static u8[16] FW_IDT
+static u8[65536] MAP
+static u64[1] MSIZE
+static u64[1] MKEY
+static u64[1] DSIZE
+static u64[1] DVER
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 bs = st_bs(st)
+    uint64 stall = load64(bs + 248)
+    wrs("---\n")
+    // the IDT the firmware runs the app on
+    uint64 idt_at = FW_IDT
+    asm { "sidt [rax]" } in(idt_at -> rax)
+    lineh("idtr_limit", load16(FW_IDT))
+    lineh("idtr_base", load64(FW_IDT + 2))
+    // the timer at entry
+    lineh("lvt", apic(0x320))
+    lineh("init", apic(0x380))
+    lineh("div", apic(0x3E0))
+    uint64 c0 = apic(0x390)
+    uefi_call4(stall, 1000, 0, 0, 0)
+    uint64 c1 = apic(0x390)
+    line("cur_moves", c0 != c1)
+    line("cur_le_init", c1 <= apic(0x380))
+    // a stall across several periods: the firmware takes every tick
+    uefi_call4(stall, 50000, 0, 0, 0)
+    line("irr20_after_stall", apic(0x210) & 1)
+    line("isr20_after_stall", apic(0x110) & 1)
+    line("cur_after_long_stall_le_init", apic(0x390) <= apic(0x380))
+    // the app's own IDT, interrupts on: the ticks are the app's
+    idt_init()
+    idt_set_handler(0x20, fn_addr("tick_stub"))
+    idt_load()
+    asm { "sti" }
+    uefi_call4(stall, 100000, 0, 0, 0)
+    asm { "cli" }
+    lidt(FW_IDT)
+    line("tick_reached_app", ticks != 0)
+    // one per 10 ms period, each at its own expiry: 10 across 100 ms, give or
+    // take one for where the stall falls in a period (QEMU's is the host's
+    // clock; the bound, not the count, is compared)
+    line("app_ticks_in_100ms_9_to_11", ticks >= 9 && ticks <= 11)
+    asm { "sti" }
+    // ExitBootServices: the timer masked, the count left running
+    MSIZE[0] = 65536
+    uefi_call5(load64(bs + 56), MSIZE, MAP, MKEY, DSIZE, DVER)
+    uint64 s = uefi_call4(load64(bs + 232), image, MKEY[0], 0, 0)
+    asm { "cli" }
+    lineh("ebs_status", s)
+    lineh("lvt_after_ebs", apic(0x320))
+    lineh("init_after_ebs", apic(0x380))
+    lineh("div_after_ebs", apic(0x3E0))
+    wrs("done\n")
+    power_off(0x604)
+    loop { asm { "hlt" } }
+    return 0
+}

@@ -1,0 +1,24 @@
+# x86-desk-mask.txt -- the rectangles of ApexRift's first desktop frame that
+# hold a MEASURED number and nothing else (scripts/fb-compare.py). One per
+# line: x0 y0 x1 y1 (x1, y1 exclusive), then why. The panel's top row draws
+# 8x16 glyphs at y = 7 (kernel.kr wm_render; FBW = 1280):
+#   x 880  the frame-time label, "fb WC N ms" (desk_fb_label): "fb WC " is the
+#          PAT verdict, a fact, compared; the number from x 928 is measured,
+#          to 1000 (the longest label, "fb WB:5 3980 ms", ends there)
+#   x 1020 the pointer's position "x,y" -- a fact, compared
+#   x 1120 "net" -- a fact, compared
+#   x 1192 the uptime clock "up S.CCs": "up " a fact, compared; the number
+#          from x 1216 measured, to the right edge
+928 7 1000 23 the frame-time label's number
+1216 7 1280 23 the uptime clock's number
+# The "ApexRift - live" window (kernel.kr wm_draw_sysmon), its rows 20 px
+# apart, labels 13 glyphs wide in cells from x 1036, so each value's cells
+# start at x 1140; a digit's first column is blank, its ink from 1141:
+#   "uptime (s) : N" -- glyphs on rows 111..118 -- measured (sys_ticks)
+#   "ticks      : N" -- glyphs on rows 131..137 -- measured (sys_ticks)
+#   "RAM  (MiB) : N" and below (rows 151..) -- facts, compared
+# Eight glyphs of value each, within the gaps between the rows; the
+# rectangles start at the ink (1141), leaving 1140 -- blank in every glyph --
+# outside.
+1141 107 1205 125 the sysmon window's uptime (s) value
+1141 127 1205 145 the sysmon window's ticks value

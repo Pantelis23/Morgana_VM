@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_exc_fault.kr -- a data abort taken at EL1 with every mask cleared first
+// (`msr daifclr, #0xf`): the handler must run with D, A, I and F all set
+// (DAIF 0x3c0). 0xDEAD0000 is outside RAM and every device on virt, as in
+// a64_vec_witness. See tests/guest/arm64/a64_exc_probe.kr. Compared with QEMU.
+import "../guest/arm64/a64_exc_probe.kr"
+
+fn a64_fault_after_report() { probe_report()  while 1 { } }
+
+static uint64 BAD = 0xDEAD0000
+fn main() {
+    puts("=== a64 exception entry: data abort at EL1, masks clear ===")  nl()
+    a64_vectors_init()
+    asm { "msr daifclr, #15" }
+    puts("  DAIF before the fault ")  put_hex(probe_daif())  nl()
+    uint64 v = load64(BAD)
+    puts("  the load returned ")  put_hex(v)  nl()
+    while 1 { }
+}

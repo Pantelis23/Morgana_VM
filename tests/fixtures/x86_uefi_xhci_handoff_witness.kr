@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_xhci_handoff_witness.kr -- the USB Legacy Support handoff on the
+// laptop's 80:14.0 (morgana-x86 --machine=g815), BEFORE ExitBootServices,
+// while the firmware is alive to answer (xHCI 1.2 §7.1.1): OS Owned set,
+// BIOS Owned watched once a millisecond through the firmware's Stall (which
+// costs the machine no instructions) for up to 1 s, as Linux and D1 wait.
+// Prints `released at <ms, rounded down to 100>` or `timeout`:
+//   no variant                10 ms (PROVISIONAL(P-030))   released at 0
+//   --xhci-variant=late       900 ms                       released at 900
+//   --xhci-variant=never      no release                   timeout
+// Ends halted with interrupts off.
+import "../guest/x86/uefi.kr"
+
+fn main() -> uint64 {
+    uint64 st = 0
+    asm { "nop" } out(rdx -> st)
+    uint64 stall = load64(st_bs(st) + 248)
+    uint64 leg = 0x8000200000 + 0x846C              // 80:14.0's USBLEGSUP (boot 5: "legacy at 846c")
+    store32(leg, load32(leg) | 0x1000000)
+    uint64 ms = 0
+    while ms < 1000 && (load32(leg) & 0x10000) != 0 {
+        uefi_call4(stall, 1000, 0, 0, 0)
+        ms = ms + 1
+    }
+    if (load32(leg) & 0x10000) == 0 { wrs("released at ")  wrd((ms / 100) * 100)  wr(10) }
+    else { wrs("timeout\n") }
+    cli()
+    hlt()
+    return 0
+}

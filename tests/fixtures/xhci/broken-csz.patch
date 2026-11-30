@@ -1,0 +1,12 @@
+--- a/core.kr
++++ b/core.kr
+@@ -160,8 +160,8 @@
+     xr_op = xr_bar + (c0 & 0xFF)
+     xr_rt = xr_bar + (xr_r32(xr_bar + 0x18) & 0xFFFFFFE0)
+     xr_dbr = xr_bar + (xr_r32(xr_bar + 0x14) & 0xFFFFFFFC)
++    // BROKEN (broken-csz.patch): contexts assumed 32 bytes, whatever CSZ says
+     xr_ctx = 32
+-    if ((xr_hcc1 >> 2) & 1) != 0 { xr_ctx = 64 }
+     // xECP (§7): HCCPARAMS1[31:16] in dwords; each capability's next pointer
+     // [15:8] in dwords; 0 ends the list. Bounded at 64 entries.
+     xr_leg = 0

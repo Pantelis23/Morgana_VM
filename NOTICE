@@ -1,0 +1,51 @@
+Morgana_VM
+Copyright (c) 2026 Panteleimon-Panagiotis ("Pantelis") Christou
+
+This product includes software developed by Panteleimon-Panagiotis Christou.
+
+Licensed under the GNU General Public License, version 3 only (GPL-3.0-only);
+the full text is in LICENSE.
+
+Third-party components
+----------------------
+
+KernRift (https://github.com/Heniokhos-Systems/KernRift)
+
+  Morgana_VM is written in KernRift and built with the KernRift compiler. The
+  compiler and its standard library are NOT part of this repository: the
+  pinned commit (ci/KERNRIFT_PIN) is fetched and built at build time by
+  ci/bootstrap-krc.sh. Programs built from this repository incorporate code
+  from KernRift's standard library (std/), which is licensed under the
+  Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+  KernRift's NOTICE file reads:
+
+    KernRift
+    Copyright (c) 2025–2026 Panteleimon-Panagiotis ("Pantelis") Christou
+    
+    This product includes software developed by Panteleimon-Panagiotis Christou.
+    
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+    
+        http://www.apache.org/licenses/LICENSE-2.0
+
+QEMU (https://www.qemu.org) and EDK II / OVMF (https://github.com/tianocore/edk2)
+
+  src/morgana-q35.kr and src/morgana-q35-gop.kr hold the ACPI tables, SMBIOS
+  structures and memory map that QEMU's q35 machine and OVMF present to a UEFI
+  application, captured by scripts/q35-tables.sh so the UEFI model can match
+  them byte for byte. QEMU generates them (GPL-2.0-or-later) and EDK II
+  (BSD-2-Clause-Patent) passes them on.
+
+ApexRift (https://github.com/Pantelis23/ApexRift)
+
+  tools/phone/krc_shim_a64.kr below its marker line is a pinned copy of
+  ApexRift's tools/krc_shim_a64.kr, licensed GPL-3.0-only like this tree.
+
+Not distributed here
+--------------------
+
+  The laptop profile (--machine=g815) needs the laptop's ACPI tables, which
+  are ASUS's firmware. They are not in this repository and are not covered by
+  its licence: scripts/g815-fetch.sh reads them from a machine you own.

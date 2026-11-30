@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_fill_witness.kr — for morgana-x86 alone (UEFI phase 3, Task 2):
+// fills OVMF's GOP framebuffer with a known pattern, pixel (x, y) =
+// (x * 3 + y * 5) & 0xFFFFFF, prints `filled` on its own line and a second
+// line `after`, then spins for ever. Before it all, a decoy line `fille`,
+// which --until-serial=filled must not take for its line. Run with --gop --until-serial=filled
+// --fb DUMP: the run must stop at the first line, not the second, and the
+// dump must be the pattern, 1280 x 800 pixels of 4 bytes.
+
+import "../guest/x86/uefi.kr"
+
+static u64[1] OUT
+static u8[16] G
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 bs = st_bs(st)
+    wrs("fille\n")
+    store64(G, 0x4A3823DC9042A9DE)  store64(G + 8, 0x6A5180D0DE7AFB96)
+    uint64 s = uefi_call4(load64(bs + 320), G, 0, OUT, 0)
+    if s != 0 { wrs("no gop\n")  loop { } }
+    uint64 m = load64(OUT[0] + 24)
+    uint64 fb = load64(m + 24)
+    uint64 y = 0
+    while y < 800 {
+        uint64 x = 0
+        while x < 1280 { store32(fb + (y * 1280 + x) * 4, (x * 3 + y * 5) & 0xFFFFFF)  x = x + 1 }
+        y = y + 1
+    }
+    wrs("filled\n")
+    wrs("after\n")
+    loop { }
+    return 0
+}

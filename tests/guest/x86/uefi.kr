@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/guest/x86/uefi.kr -- what every UEFI witness shares: calling firmware
+// with the Microsoft x64 convention, printing to COM1, finding tables.
+//
+// WHY COM1 AND NOT ConOut. OVMF's serial terminal decorates ConOut text with
+// escape sequences, and a witness compared byte for byte with it would be
+// comparing a terminal emulation. COM1 at 0x3F8 is the same port under OVMF
+// (q35's 16550) and under morgana-x86, and carries exactly what is written.
+//
+// THE CALLS ARE FIVE PUSHES, NOT FOUR, as ApexRift's core/uefi.kr found:
+// 32 bytes of shadow space, and at the call rsp must be 16-byte aligned; at
+// this function's entry it is 8 mod 16, so four pushes leave it misaligned and
+// a firmware that touches SSE faults. The fifth push is padding -- or, in
+// uefi_call5, the fifth argument, which lands exactly at [rsp+32] above the
+// shadow space where the convention wants it. The assembler has no `sub rsp,
+// imm`, which is why it is pushes at all.
+
+import "../../../ci/.krc/kernrift/std/x86.kr"
+
+@naked
+fn uefi_call4(uint64 f, uint64 a1, uint64 a2, uint64 a3, uint64 a4) -> uint64 {
+    asm { "mov r9, r8" }
+    asm { "mov r8, rcx" }
+    asm { "mov rcx, rsi" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "call rdi" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "ret" }
+    return 0
+}
+@naked
+fn uefi_call5(uint64 f, uint64 a1, uint64 a2, uint64 a3, uint64 a4, uint64 a5) -> uint64 {
+    asm { "push r9" }
+    asm { "mov r9, r8" }
+    asm { "mov r8, rcx" }
+    asm { "mov rcx, rsi" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "push rax" }
+    asm { "call rdi" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "pop rcx" }
+    asm { "ret" }
+    return 0
+}
+
+// --- COM1 --------------------------------------------------------------------
+fn wr(uint64 c) {
+    while (inb(0x3FD) & 0x20) == 0 { }
+    outb(0x3F8, c)
+}
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+static u8[32] UWBUF
+fn wrd(uint64 v) {
+    uint64 i = 32
+    if v == 0 { i = i - 1  store8(UWBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(UWBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    while i < 32 { wr(load8(UWBUF + i))  i = i + 1 }
+}
+fn hexd(uint64 d) { if d < 10 { wr(48 + d) } else { wr(87 + d) } }
+fn wrhex(uint64 v) {
+    uint64 sh = 60
+    uint64 started = 0
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 { started = 1 }
+        if sh == 0 { started = 1 }
+        if started != 0 { hexd(d) }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+fn wrhex2(uint64 v) { hexd((v >> 4) & 15)  hexd(v & 15) }
+fn wrbytes(uint64 p, uint64 n) {
+    uint64 i = 0
+    while i < n { wrhex2(load8(p + i))  i = i + 1 }
+}
+fn line(uint64 name, uint64 v) { wrs(name)  wr(61)  wrd(v)  wr(10) }
+fn lineh(uint64 name, uint64 v) { wrs(name)  wr(61)  wrhex(v)  wr(10) }
+
+// --- the System Table (UEFI 2.x, x64 offsets) -----------------------------------
+fn st_conout(uint64 st) -> uint64 { return load64(st + 64) }
+fn st_rt(uint64 st) -> uint64 { return load64(st + 88) }
+fn st_bs(uint64 st) -> uint64 { return load64(st + 96) }
+fn st_ncfg(uint64 st) -> uint64 { return load64(st + 104) }
+fn st_cfg(uint64 st) -> uint64 { return load64(st + 112) }
+// The configuration table entry whose GUID is (lo, hi) as the two
+// little-endian halves of its 16 bytes: its table pointer, or 0.
+fn cfg_find(uint64 st, uint64 lo, uint64 hi) -> uint64 {
+    uint64 n = st_ncfg(st)
+    uint64 t = st_cfg(st)
+    uint64 i = 0
+    while i < n {
+        uint64 e = t + i * 24
+        if load64(e) == lo && load64(e + 8) == hi { return load64(e + 16) }
+        i = i + 1
+    }
+    return 0
+}
+static uint64 GUID_ACPI20_LO = 0x11D3E4F18868E871
+static uint64 GUID_ACPI20_HI = 0x81883CC7800022BC
+static uint64 GUID_SMBIOS3_LO = 0x4A2C9794F2FD1544
+static uint64 GUID_SMBIOS3_HI = 0x94E320CFBBE52E99
+
+// Power off through the FADT's PM1a control block (SLP_EN; q35's S5 type 0).
+fn power_off(uint64 pm1a) { outw(pm1a, 0x2000) }

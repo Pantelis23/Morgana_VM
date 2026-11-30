@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// src/morgana-g815.kr -- morgana-x86 --machine=g815: the user's ASUS ROG Strix
+// G18 G815LW, as its boot reports (tests/fixtures/g815/boot5-REPORT.TXT) and
+// its own firmware tables (loaded with --g815-acpi=, see xe_g815_acpi_load) show it.
+//
+// MEASURED values cite the report line they come from. Everything else is
+// INVENTED and tagged PROVISIONAL(P-NNN); docs/g815-provisional.md lists each,
+// with what will replace it (the laptop dump, tools/g815-dump/), and test.sh
+// holds the tags and the list to each other.
+
+// --- where the firmware put things (boot 5) -----------------------------------
+// The image: "type 1 at 0x47606000 pages 0x20f  <- kernel code" -- the loaded
+// BOOTX64.EFI (0x20F pages is its SizeOfImage), so it ends at 0x47815000.
+static uint64 XE_G815_IMG_END = 0x47815000
+static uint64 XE_G815_IMG_PAGES = 0x20f
+// The System Table: "system table 0x63f58018". Its page is the top of the
+// runtime-data run this model allocates its runtime objects from, as OVMF's
+// is on q35; the run itself is PROVISIONAL(P-006).
+static uint64 XE_G815_ST = 0x63F58018
+static uint64 XE_G815_RTDATA = 0x63F00000
+// The entry stack: inside "type 4 at 0x47a57000 pages 0x3341  <- stack",
+// entered at the rsp that puts the report's "stack 0x4ad966a0" where it is
+// (that line is the +diag kernel's rsp in uefi_diag_report; the distance from
+// the entry rsp is the kernel's own frames, measured on q35 -- see the ledger).
+// PROVISIONAL(P-007): the stack's base and entry rsp.
+static uint64 XE_G815_STACK_LO = 0x4AD78000
+static uint64 XE_G815_ENTRY_RSP = 0x4AD97AF8         // the report's 0x4ad966a0 + the boot-5 kernel's 0x1458 of frames (measured under g815)
+// THE POOLS: AllocatePool's pages, taken top-down from here, in a loader-data
+// run above the stack -- not below the image, as on q35, where they would eat
+// into the measured conventional run at 0x42f96000 ("pages 0x4462" is the
+// map with the boot-5 kernel's pools already taken). PROVISIONAL(P-013).
+static uint64 XE_G815_POOL_TOP = 0x4B598000
+// The model's own boot-services RAM -- its tables, its page tables, its IDT --
+// inside the same type-4 run, below the stack. PROVISIONAL(P-008): where the
+// laptop's firmware keeps its own is not reported.
+static uint64 XE_G815_FW_DATA = 0x48000000
+static uint64 XE_G815_FW_DATA_END = 0x48400000
+static uint64 XE_G815_IDT = 0x48400018
+static uint64 XE_G815_PML4 = 0x47A59000
+// CR0 at entry: "CR0 0x0000000080010013" (PG|WP|ET|MP|PE; NE clear, unlike
+// OVMF's 0x80010033). CR4 0x668 and EFER 0xD00 are q35's too.
+static uint64 XE_G815_CR0 = 0x80010013
+// RAM: below 2 GiB, and 4 GiB to "highest 0x0000001080000000". MTRR0 makes
+// 2-4 GiB the PCI hole (Task 4's memtype lines).
+static uint64 XE_G815_RAM_LO = 0x80000000
+static uint64 XE_G815_RAM_HI_END = 0x1080000000
+
+// --- THE LAPTOP'S ACPI TABLES, LOADED, NOT COMPILED IN ----------------------
+//
+// They are ASUS's firmware, so they are not in this repository: they are
+// fetched (scripts/g815-fetch.sh, read-only over ssh), placed with the
+// invented RSDP, XSDT, FACS and SSDT stubs (P-001..P-005, scripts/
+// g815-tables.sh), and loaded here from --g815-acpi=FILE: "MGACPI01", the
+// RSDP's address, the record count, then each record's guest address, length
+// and bytes, padded to 8. Everything is checked when it is read, so a bad file
+// is refused before the machine starts and never copied half-way.
+static uint64 XE_G815_RSDP = 0                 // PROVISIONAL(P-001): set from the file
+static uint64 xe_g815_acpi = 0                 // the file's bytes
+static uint64 xe_g815_acpi_n = 0               // its record count
+
+// 0 loaded; 1 it cannot be read; 2 it is not a placed-tables file; 3 a record
+// lies outside the laptop's low RAM.
+fn xe_g815_acpi_load(uint64 path) -> uint64 {
+    uint64 h = file_open(path, 0)
+    if is_errno(h) != 0 { return 1 }
+    uint64 len = file_size(h)
+    if len < 24 { file_close(h)  return 2 }
+    uint64 buf = alloc(len)
+    if buf == 0 { file_close(h)  return 1 }
+    uint64 got = file_read(h, buf, len)
+    file_close(h)
+    if is_errno(got) != 0 || got != len { return 1 }
+    if load64(buf) != 0x313049504341474D { return 2 }      // "MGACPI01"
+    uint64 n = load64(buf + 16)
+    if n == 0 || n > 4096 { return 2 }
+    uint64 o = 24
+    uint64 i = 0
+    while i < n {
+        if o + 16 > len { return 2 }
+        uint64 a = load64(buf + o)
+        uint64 l = load64(buf + o + 8)
+        uint64 pad = (l + 7) & 0xFFFFFFFFFFFFFFF8
+        if l > len || pad > len - o - 16 { return 2 }
+        if a >= XE_G815_RAM_LO || l > XE_G815_RAM_LO - a { return 3 }
+        o = o + 16 + pad
+        i = i + 1
+    }
+    if o != len { return 2 }
+    xe_g815_acpi = buf
+    xe_g815_acpi_n = n
+    XE_G815_RSDP = load64(buf + 8)
+    return 0
+}
+
+// Into guest memory, from xe_q35_set_blobs() under --machine=g815.
+fn xe_g815_blobs() {
+    uint64 o = 24
+    uint64 i = 0
+    while i < xe_g815_acpi_n {
+        uint64 a = load64(xe_g815_acpi + o)
+        uint64 l = load64(xe_g815_acpi + o + 8)
+        memcpy(xe_mem + a, xe_g815_acpi + o + 16, l)
+        o = o + 16 + ((l + 7) & 0xFFFFFFFFFFFFFFF8)
+        i = i + 1
+    }
+}
+
+// Set the firmware model's addresses to the laptop's (before anything is
+// placed). Called once, from main, under --machine=g815.
+fn xe_g815_setup() {
+    XE_RAM = XE_G815_RAM_LO
+    xe_ram_hi_end = XE_G815_RAM_HI_END
+    XE_FW_DATA = XE_G815_FW_DATA
+    XE_FW_DATA_END = XE_G815_FW_DATA_END
+    XE_FW_RTDATA = XE_G815_RTDATA
+    XE_FW_RTDATA_END = XE_G815_ST & (0 - 4096)
+    XE_FW_ST_AT = XE_G815_ST
+    XE_FW_STACK_LO = XE_G815_STACK_LO
+    XE_FW_ENTRY_RSP = XE_G815_ENTRY_RSP
+    XE_FW_IDT = XE_G815_IDT
+    XE_PT_PML4 = XE_G815_PML4
+    XE_FW_CR0 = XE_G815_CR0
+    XE_IPS = XE_G815_HZ
+    XE_TSC_HZ = XE_G815_HZ
+    xe_x2cap = 1                               // "cpu feat ... x2apic 1"
+    xe_rtl = 1                                 // the laptop's RTL8125, at its own place
+    XE_GOP_FB = XE_G815_FB
+    XE_GOP_FB_BAR = XE_G815_FB_SIZE
+    XE_RTL_DEVFN = XE_G815_RTL_DEVFN
+    XE_RTL_BAR2 = XE_G815_RTL_BAR2
+    XE_RTL_BAR4 = XE_G815_RTL_BAR4
+    XE_RTL_IO = XE_G815_RTL_IO
+    XE_LA_HZ = 38400000                        // the crystal (CPUID 0x15), the APIC timer's clock
+    XE_LA_VER = 0x1060015                      // "apic regs ... ver 1060015": seven LVTs, directed EOI
+}
+
+// The configuration table: ACPI 2.0 and ACPI 1.0, both at the RSDP.
+// PROVISIONAL(P-006): the laptop's has more entries (SMBIOS among them) in
+// an order not reported.
+static uint64 XE_G815_NCFG = 2
+fn xe_g815_cfg(uint64 t) {
+    xe_hexput(xe_mem + t + 0, "71e86888f1e4d311bc220080c73c8881")  store64(xe_mem + t + 16, XE_G815_RSDP)
+    xe_hexput(xe_mem + t + 24, "302d9deb882dd3119a160090273fc14d")  store64(xe_mem + t + 40, XE_G815_RSDP)
+}
+
+// --- the display ---------------------------------------------------------------
+// "GOP 2560x1600 pitch 4096 at 0x000000e400000000": one mode, BGRx
+// (PROVISIONAL(P-020): the report prints neither the pixel format nor the
+// number of modes), 4096 pixels per scan line, the framebuffer 4096 x 1600 x 4
+// bytes (its size PROVISIONAL(P-020) too: the GPU's aperture is larger).
+// SetMode, Blt and a write past the end are named stops, as on q35.
+static uint64 XE_G815_FB = 0xE400000000
+static uint64 XE_G815_W = 2560
+static uint64 XE_G815_H = 1600
+static uint64 XE_G815_PPSL = 4096
+static uint64 XE_G815_FB_SIZE = 0x1900000
+static uint64 XE_G815_NMODES = 1
+
+// --- PCI, the VT-d units, the xHCIs ---------------------------------------------
+// The 37 functions' headers and the xHCIs' registers: src/morgana-g815-pci.kr
+// (scripts/g815-pci.sh). The 38th, the RTL8125 at 82:00.0, is the --rtl8125
+// model placed where the laptop has it: "nic 10ec:8125 at 82:00.0 cmd 0007 pm
+// D0 bar2 b8000000 64-bit" -- its I/O BAR and MSI-X BAR PROVISIONAL(P-017).
+static uint64 XE_G815_RTL_DEVFN = 0x8200
+static uint64 XE_G815_RTL_BAR2 = 0xB8000000
+static uint64 XE_G815_RTL_BAR4 = 0xB8010000
+static uint64 XE_G815_RTL_IO = 0x3000
+// The Wi-Fi's registers: "nic 8086:272b at 81:00.0 ... bar0 b8100000 64-bit"
+// -- the header only; its 16 KiB (PROVISIONAL(P-017)) are a named stop.
+static uint64 XE_G815_WIFI = 0xB8100000
+// ECAM, MCFG's window (0xc0000000, buses 0-223): the same headers, read-only;
+// past a header's 256 bytes, 0 (PROVISIONAL(P-015)).
+static uint64 XE_G815_ECAM = 0xC0000000
+static uint64 XE_G815_ECAM_END = 0xCE000000
+
+// THE VT-d UNITS (DMAR: fc800000 graphics, fc810000 the rest; boot 5: "tes=1
+// prs=0 plmr/phmr=1 ires=0 cfis=0" on both): GSTS with TES set, PMEN clear,
+// CAP with PLMR and PHMR (the rest of CAP, and VER, PROVISIONAL(P-018)). The
+// kernel's checkpoint 23 turns translation off on the non-graphics unit
+// (GCMD.TE clear, then GSTS.TES polled) -- the one write modelled: GSTS.TES
+// follows GCMD.TE; any other command bit, and any write to the graphics unit,
+// is a named stop.
+static uint64 XE_G815_VTD0 = 0xFC800000
+static uint64 XE_G815_VTD1 = 0xFC810000
+static uint64 XE_G815_VTD_CAP = 0x00D2008C40660462
+static u64[2] xe_g815_gsts
+static u64[2] xe_g815_pmen
+
+// THE THREE xHCIs, as core instances (src/morgana-xhci.kr), from the same
+// boot-5 table (src/morgana-g815-pci.kr). `which` is that table's order:
+// 0 00:0d.0 (8086:7ec0), 1 17:00.0 (8086:5782), 2 80:14.0 (8086:7f6e, the PCH,
+// the keyboard's). Capability registers, the xECP headers and the protocols'
+// dwords, the operational state and every PORTSC are boot 5's; the legacy
+// dwords become the live semaphores. The PSI dwords were never read (D1
+// §5.1): PROVISIONAL(P-028), the default speed IDs of §7.2.2.1.1 laid out as
+// PSIs -- USB2 (PSIC 3): FS 12 Mb/s, LS 1.5 Mb/s, HS 480 Mb/s; USB3 (PSIC 4):
+// 5 and 10 Gb/s, and the x2 lanes of each (USB 3.2), until the dump reads them.
+// A protocol's dword 2 is boot 5's PSIC, count and first port with every other
+// bit (the hub and LPM flags) zero: PROVISIONAL(P-029), the report prints the
+// parsed fields only.
+static u8[3072] xx_g815_rec
+static u8[960] xx_g815_xecp                    // 40 (offset, value) dword pairs a controller
+fn xx_g815_psi(uint64 x, uint64 n, uint64 off, uint64 v) -> uint64 {
+    store32(x + n * 8, off)  store32(x + n * 8 + 4, v)
+    return n + 1
+}
+fn xx_g815_find(uint64 x, uint64 n, uint64 off) -> uint64 {
+    uint64 i = 0
+    while i < n { if load32(x + i * 8) == off { return load32(x + i * 8 + 4) & 0xFFFFFFFF }  i = i + 1 }
+    return 0xFFFFFFFFFFFFFFFF
+}
+fn xx_g815_set(uint64 x, uint64 n, uint64 off, uint64 v) {
+    uint64 i = 0
+    while i < n { if load32(x + i * 8) == off { store32(x + i * 8 + 4, v) }  i = i + 1 }
+}
+fn xx_g815_drop(uint64 x, uint64 n, uint64 off) {
+    uint64 i = 0
+    while i < n { if load32(x + i * 8) == off { store32(x + i * 8, 0xFFFFFFFF) }  i = i + 1 }
+}
+fn xx_cfg_g815(uint64 which) -> uint64 {
+    uint64 r = xx_g815_rec + which * 1024
+    uint64 x = xx_g815_xecp + which * 320
+    memset(r, 0, 1024)
+    store64(r + XXC_G815, 1)
+    store64(r + XXC_PRE, 1)
+    store64(r + XXC_SPAN, 0x10000)
+    store64(r + XXC_BAR0, xe_g815_xhci_bar[which])
+    // the functions, as boot 5 names them: 00:0d.0, 17:00.0, 80:14.0
+    if which == 0 { store64(r + XXC_KEY, 0x0068)  store64(r + XXC_THIN, 1) }
+    if which == 1 { store64(r + XXC_KEY, 0x1700)  store64(r + XXC_THIN, 1) }
+    if which == 2 { store64(r + XXC_KEY, 0x80A0) }
+    uint64 nx = 0
+    uint64 k = 0
+    while k < xe_g815_xhci_n[which] {
+        uint64 o = xe_g815_xhci_off[which * XE_G815_XHCI_MAX + k]
+        uint64 v = xe_g815_xhci_val[which * XE_G815_XHCI_MAX + k]
+        if o == 0x00 { store64(r + XXC_CAP0, v) }
+        if o == 0x04 { store64(r + XXC_HCS1, v) }
+        if o == 0x08 { store64(r + XXC_HCS2, v) }
+        if o == 0x0C { store64(r + XXC_HCS3, v) }
+        if o == 0x10 { store64(r + XXC_HCC1, v) }
+        if o == 0x14 { store64(r + XXC_DBOFF, v) }
+        if o == 0x18 { store64(r + XXC_RTSOFF, v) }
+        if o == 0x1C { store64(r + XXC_HCC2, v) }
+        if o == 0x80 { store64(r + XXC_USBCMD0, v) }
+        if o == 0x84 { store64(r + XXC_USBSTS0, v) }
+        if o == 0xB8 { store64(r + XXC_CONFIG0, v) }
+        if o >= 0x480 && o < 0x480 + 32 * 0x10 { store64(r + XXC_PORTSC0 + ((o - 0x480) / 0x10) * 8, v) }
+        if o >= 0x8000 { nx = xx_g815_psi(x, nx, o, v) }
+        k = k + 1
+    }
+    // the USB Legacy Support capability, found by walking the chain from
+    // HCCPARAMS1's xECP pointer by the next pointers (not by a low byte of 1,
+    // which a protocol's port-offset dword also has): its two dwords leave the
+    // read-only list and become the live semaphores
+    uint64 off = ((load64(r + XXC_HCC1) >> 16) & 0xFFFF) * 4
+    uint64 guard = 0
+    while off != 0 && guard < 64 {
+        uint64 h = xx_g815_find(x, nx, off)
+        if h == 0xFFFFFFFFFFFFFFFF { off = 0 }
+        else {
+            if (h & 0xFF) == 1 {
+                store64(r + XXC_LEG, off)
+                store64(r + XXC_LEGSUP0, h)
+                uint64 ct = xx_g815_find(x, nx, off + 4)
+                if ct != 0xFFFFFFFFFFFFFFFF { store64(r + XXC_LEGCTL0, ct) }
+                xx_g815_drop(x, nx, off)
+                xx_g815_drop(x, nx, off + 4)
+            }
+            uint64 nxp = (h >> 8) & 0xFF
+            if nxp == 0 { off = 0 } else { off = off + nxp * 4 }
+        }
+        guard = guard + 1
+    }
+    nx = xx_g815_psi(x, nx, 0x8010, 0x000C0021)       // FS: PSIV 1, 12 Mb/s
+    nx = xx_g815_psi(x, nx, 0x8014, 0x05DC0012)       // LS: PSIV 2, 1500 Kb/s
+    nx = xx_g815_psi(x, nx, 0x8018, 0x01E00023)       // HS: PSIV 3, 480 Mb/s
+    nx = xx_g815_psi(x, nx, 0x8030, 0x00050034)       // SS Gen1: PSIV 4, 5 Gb/s
+    nx = xx_g815_psi(x, nx, 0x8034, 0x000A4035)       // Gen2: PSIV 5, 10 Gb/s, SSP
+    nx = xx_g815_psi(x, nx, 0x8038, 0x000A0036)       // Gen1x2: PSIV 6, 10 Gb/s
+    nx = xx_g815_psi(x, nx, 0x803C, 0x00144037)       // Gen2x2: PSIV 7, 20 Gb/s, SSP
+    store64(r + XXC_XECP, x)
+    store64(r + XXC_NXECP, nx)
+    // the end of the chain's extent: past the last capability (its header, or
+    // a protocol's PSI dwords) -- every offset the list holds, + 4
+    uint64 xe = 0
+    k = 0
+    while k < nx { if load32(x + k * 8) != 0xFFFFFFFF && load32(x + k * 8) + 4 > xe { xe = load32(x + k * 8) + 4 }  k = k + 1 }
+    if load64(r + XXC_LEG) + 8 > xe { xe = load64(r + XXC_LEG) + 8 }
+    store64(r + XXC_XEND, xe)
+    return r
+}
+
+fn xe_g815_dev_init() {
+    xe_g815_xhci_init()
+    xx_new(xx_cfg_g815(0))
+    xx_new(xx_cfg_g815(1))
+    uint64 r2 = xx_cfg_g815(2)
+    if xx_variant == 3 { store64(r2 + XXC_HCC1, load64(r2 + XXC_HCC1) | 4) }   // --xhci-variant=csz1
+    if xx_variant == 6 {
+        // --xhci-variant=psi: USB2 speed IDs 5 FS, 6 LS, 7 HS (PROVISIONAL(P-037))
+        xx_g815_set(load64(r2 + XXC_XECP), load64(r2 + XXC_NXECP), 0x8010, 0x000C0025)
+        xx_g815_set(load64(r2 + XXC_XECP), load64(r2 + XXC_NXECP), 0x8014, 0x05DC0016)
+        xx_g815_set(load64(r2 + XXC_XECP), load64(r2 + XXC_NXECP), 0x8018, 0x01E00027)
+    }
+    ud_kbd_var = xx_variant
+    store64(r2 + XXC_PORTDEV + 3 * 8, ud_new(UD_G815_KBD) + 1)        // the keyboard on 80:14.0's port 4
+    store64(r2 + XXC_PORTDEV + 4 * 8, ud_new(UD_G815_CAM) + 1)        // the camera on port 5
+    store64(r2 + XXC_PORTDEV + 13 * 8, ud_new(UD_G815_BT) + 1)        // the Bluetooth on port 14
+    // port 19: boot 5 saw a SuperSpeed device there (PORTSC 0x1203), and the
+    // firmware's state keeps it -- ApexRift's report and boot 4's hold count
+    // it. On 2026-11-13 Windows reported nothing there, and what it was is
+    // unknown, so no device stands behind it: after the controller's reset
+    // the port is empty, as it would be on the laptop today.
+    xx_new(r2)
+    xe_g815_gsts[0] = 0x80000000  xe_g815_gsts[1] = 0x80000000
+    xe_g815_pmen[0] = 0  xe_g815_pmen[1] = 0
+}
+
+// One configuration-space byte at bus.dev.fn (key bus << 8 | devfn), reg: 0xFF
+// where nothing answers.
+fn xe_g815_cfg8(uint64 key, uint64 reg) -> uint64 {
+    if key == XE_G815_RTL_DEVFN { if reg < 256 { return load8(xe_rtl_cfg + reg) }  return 0 }
+    uint64 i = 0
+    while i < xe_q35_npci {
+        if xe_q35_pci_bdf[i] == key {
+            if reg < 256 { return load8(xe_q35_pci + i * 256 + reg) }
+            return 0
+        }
+        i = i + 1
+    }
+    return 0xFF
+}
+
+// MMIO the laptop answers: 1 in xe_g815_hit when the address was g815's.
+static uint64 xe_g815_hit = 0
+fn xe_g815_vtd_unit(uint64 a) -> uint64 {
+    if a >= XE_G815_VTD0 && a < XE_G815_VTD0 + 0x1000 { return 0 }
+    if a >= XE_G815_VTD1 && a < XE_G815_VTD1 + 0x1000 { return 1 }
+    return 2
+}
+fn xe_g815_rd(uint64 a, uint64 n) -> uint64 {
+    xe_g815_hit = 1
+    uint64 xh = xx_hit(a)
+    if xh != 0 { return xx_rd(xh - 1, a - xx_bar(xh - 1), n) }
+    uint64 u = xe_g815_vtd_unit(a)
+    if u != 2 {
+        uint64 o = a & 0xFFF
+        uint64 v = 0xFFFFFFFFFFFFFFFF
+        if o == 0x00 { v = 0x10 }
+        if o == 0x08 { v = XE_G815_VTD_CAP }
+        if o == 0x0C { v = XE_G815_VTD_CAP >> 32 }
+        if o == 0x1C { v = xe_g815_gsts[u] }
+        if o == 0x64 { v = xe_g815_pmen[u] }
+        if v == 0xFFFFFFFFFFFFFFFF || (n != 4 && n != 8) || (n == 8 && o != 0x08) {
+            xe_stop_note(XE_G815, "a VT-d register other than VER, CAP, GSTS and PMEN")
+            return 0
+        }
+        if n == 4 { v = v & 0xFFFFFFFF }
+        return v
+    }
+    if a >= XE_G815_WIFI && a < XE_G815_WIFI + 0x4000 {
+        xe_stop_note(XE_G815, "the Wi-Fi's registers (8086:272b at 81:00.0: its header only is modelled)")
+        return 0
+    }
+    if a >= XE_G815_ECAM && a < XE_G815_ECAM_END {
+        uint64 e = a - XE_G815_ECAM
+        uint64 key = (e >> 12) & 0xFFFF
+        uint64 r = 0
+        uint64 i = 0
+        while i < n { r = r | (xe_g815_cfg8(key, (e & 0xFFF) + i) << (i * 8))  i = i + 1 }
+        return r
+    }
+    xe_g815_hit = 0
+    return 0
+}
+fn xe_g815_wr(uint64 a, uint64 n, uint64 v) {
+    xe_g815_hit = 1
+    uint64 xw = xx_hit(a)
+    if xw != 0 { xx_wr(xw - 1, a - xx_bar(xw - 1), n, v)  return }
+    uint64 u = xe_g815_vtd_unit(a)
+    if u != 2 {
+        uint64 o = a & 0xFFF
+        if u == 1 && n == 4 && o == 0x18 && (v & 0x7FFFFFFF) == 0 {
+            xe_g815_gsts[1] = (xe_g815_gsts[1] & 0x7FFFFFFF) | (v & 0x80000000)
+            return
+        }
+        xe_stop_note(XE_G815, "a VT-d write other than the non-graphics unit's GCMD.TE")
+        return
+    }
+    if a >= XE_G815_WIFI && a < XE_G815_WIFI + 0x4000 {
+        xe_stop_note(XE_G815, "the Wi-Fi's registers (8086:272b at 81:00.0: its header only is modelled)")
+        return
+    }
+    if a >= XE_G815_ECAM && a < XE_G815_ECAM_END {
+        xe_stop_note(XE_G815, "an ECAM write (the laptop's configuration spaces are modelled read-only)")
+        return
+    }
+    xe_g815_hit = 0
+}
+
+// The memory map. MEASURED (boot 5): the conventional runs at 0x100000
+// (0x42e16 pages), 0x42f96000 (0x4462) and 0x100000000 (0xf80000) -- which the
+// base map's RAM already is -- the image (type 1, derived), and the stack's
+// type-4 run. The ACPI reclaim run holds the DSDT at the FADT's 0x615e3000.
+// PROVISIONAL(P-009): every other entry. Chosen so that, with the kernel's own
+// allocations, the map has the report's 79 entries and its conventional
+// memory sums to the report's 64635 MiB: below 1 MiB, 0x9f pages; ten
+// 210-page conventional runs between boot-services runs (each under the 4096
+// pages the report would print); boot-services code and data alternating so
+// no two neighbours merge (the first is code: data would merge with the stack
+// run and change its measured length); then ACPI reclaim, NVS (holding the
+// FACS at its measured 0x6181c000), runtime code and data (holding the System
+// Table), and the reserved top of the 2 GiB; outside RAM, the ECAM window
+// (MCFG: 0xc0000000, buses 0-223), the APIC, IOAPIC and HPET pages and the
+// flash, which holds this model's trap pages at 0xffc00000.
+fn xe_g815_map_fixed() {
+    xe_map_fixed(4, 0x47a57000, 0x3341, 0xf)         // measured: "type 4 at 0x47a57000 pages 0x3341  <- stack"
+    xe_map_fixed(4, 0x0, 0x1, 0xf)
+    xe_map_fixed(7, 0x1000, 0x9f, 0xf)
+    // the legacy hole: backed by this model's RAM but in no RAM entry, so it
+    // is listed directly, once (the inside pass)
+    if xe_map_outside == 0 { xe_map_put(0xA0000, 0x100000, 0, 0x1) }
+    xe_map_fixed(4, 0x42f16000, 0x80, 0xf)
+    xe_map_fixed(2, 0x473f8000, 0x20e, 0xf)
+    xe_map_fixed(3, 0x47815000, 0x242, 0xf)
+    xe_map_fixed(2, 0x4ad98000, 0x800, 0xf)          // the pools (XE_G815_POOL_TOP)
+    xe_map_fixed(4, 0x4b598000, 0x800, 0xf)
+    xe_map_fixed(7, 0x4bd98000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x4be6a000, 0x800, 0xf)
+    xe_map_fixed(4, 0x4c66a000, 0x800, 0xf)
+    xe_map_fixed(7, 0x4ce6a000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x4cf3c000, 0x800, 0xf)
+    xe_map_fixed(4, 0x4d73c000, 0x800, 0xf)
+    xe_map_fixed(7, 0x4df3c000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x4e00e000, 0x800, 0xf)
+    xe_map_fixed(4, 0x4e80e000, 0x800, 0xf)
+    xe_map_fixed(7, 0x4f00e000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x4f0e0000, 0x800, 0xf)
+    xe_map_fixed(4, 0x4f8e0000, 0x800, 0xf)
+    xe_map_fixed(7, 0x500e0000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x501b2000, 0x800, 0xf)
+    xe_map_fixed(4, 0x509b2000, 0x800, 0xf)
+    xe_map_fixed(7, 0x511b2000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x51284000, 0x800, 0xf)
+    xe_map_fixed(4, 0x51a84000, 0x800, 0xf)
+    xe_map_fixed(7, 0x52284000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x52356000, 0x800, 0xf)
+    xe_map_fixed(4, 0x52b56000, 0x800, 0xf)
+    xe_map_fixed(7, 0x53356000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x53428000, 0x800, 0xf)
+    xe_map_fixed(4, 0x53c28000, 0x800, 0xf)
+    xe_map_fixed(7, 0x54428000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x544fa000, 0x800, 0xf)
+    xe_map_fixed(4, 0x54cfa000, 0x800, 0xf)
+    xe_map_fixed(7, 0x554fa000, 0xd2, 0xf)
+    xe_map_fixed(3, 0x555cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x55dcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x565cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x56dcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x575cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x57dcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x585cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x58dcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x595cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x59dcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x5a5cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x5adcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x5b5cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x5bdcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x5c5cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x5cdcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x5d5cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x5ddcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x5e5cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x5edcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x5f5cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x5fdcc000, 0x800, 0xf)
+    xe_map_fixed(3, 0x605cc000, 0x800, 0xf)
+    xe_map_fixed(4, 0x60dcc000, 0x817, 0xf)
+    xe_map_fixed(9, 0x615e3000, 0x8d, 0xf)
+    xe_map_fixed(4, 0x61670000, 0x90, 0xf)
+    xe_map_fixed(10, 0x61700000, 0x200, 0xf)
+    xe_map_fixed(4, 0x61900000, 0x2500, 0xf)
+    xe_map_fixed(5, 0x63e00000, 0x100, 0x800000000000000f)
+    xe_map_fixed(6, 0x63f00000, 0x59, 0x800000000000000f)
+    xe_map_fixed(4, 0x63f59000, 0x80a7, 0xf)
+    xe_map_fixed(0, 0x6c000000, 0x14000, 0x1)
+    xe_map_fixed(11, 0xc0000000, 0xe000, 0x8000000000000001)
+    xe_map_fixed(11, 0xfe000000, 0x11, 0x8000000000000001)
+    xe_map_fixed(11, 0xfec00000, 0x1, 0x8000000000000001)
+    xe_map_fixed(11, 0xfed00000, 0x1, 0x8000000000000001)
+    xe_map_fixed(11, 0xfee00000, 0x1, 0x8000000000000001)
+    xe_map_fixed(11, 0xff000000, 0x1000, 0x8000000000000001)
+}
+
+// --- the CPU ------------------------------------------------------------------
+// TIME: the laptop's TSC runs at 3.072 GHz ("cpuid 15 den 2 num 160 crystal
+// 38400000 Hz": 38.4 MHz * 160 / 2), and under g815 one instruction is one
+// TSC cycle -- XE_IPS = XE_TSC_HZ = 3,072,000,000. A declared simplification
+// (the user's choice, 2026-11-13: a core retiring about one of these simple
+// instructions per cycle), not a measurement: it decides how long a loop the
+// kernel times takes in the laptop's seconds. q35 keeps 50 MIPS and its 1 GHz
+// TSC.
+static uint64 XE_G815_HZ = 3072000000
+// IA32_ARCH_CAPABILITIES: bit 21 (XAPIC_DISABLE_STATUS enumerated), which the
+// report's "xapic lock 1" needs -- ApexRift reads MSR 0xBD only when it is set.
+// Every other bit PROVISIONAL(P-012).
+static uint64 XE_G815_ARCH_CAP = 0x200000
+
+// CPUID: "cpu fam 06 model c6 step 2 maxleaf 23 ext 80000008 hv 0", "cpu feat
+// apic 1 x2apic 1 tscdl 1 arat 1 invtsc 1 archcap 1", "cpuid 15 den 2 num 160
+// crystal 38400000", "cpuid 16 base 3100 max 5400 bus 100", and 42 physical
+// address bits (the report's MTRR masks reach bit 41; DMAR's HAW is 41).
+// Everything else PROVISIONAL(P-010): leaf 1's other bits are qemu64's -- the
+// instructions morgana-x86 executes -- so RDRAND, AVX, XSAVE and the real
+// part's other features are not offered.
+fn xe_g815_cpuid(uint64 leaf, uint64 sub) {
+    uint64 apic = xe_apic_en() << 9
+    if leaf == 0 { xe_cpuid_set(0x23, 0x756E6547, 0x6C65746E, 0x49656E69)  return }     // "GenuineIntel"
+    if leaf == 1 { xe_cpuid_set(0xC0662, 0x800, 0x01202001, 0x078BF9FD | apic)  return }
+    if leaf == 5 { xe_cpuid_set(0, 0, 3, 0)  return }
+    if leaf == 6 { xe_cpuid_set(4, 0, 0, 0)  return }                                    // ARAT
+    if leaf == 7 { if sub == 0 { xe_cpuid_set(0, 0, 0, 0x20000000)  return } }          // ARCH_CAPABILITIES
+    if leaf == 0xB {
+        if sub == 0 { xe_cpuid_set(0, 1, 0x100, 0)  return }
+        if sub == 1 { xe_cpuid_set(7, 24, 0x201, 0)  return }
+        xe_cpuid_set(0, 0, sub & 0xFF, 0)
+        return
+    }
+    if leaf == 0x15 { xe_cpuid_set(2, 160, 38400000, 0)  return }
+    if leaf == 0x16 { xe_cpuid_set(3100, 5400, 100, 0)  return }
+    if leaf == 0x80000000 { xe_cpuid_set(0x80000008, 0, 0, 0)  return }
+    if leaf == 0x80000001 { xe_cpuid_set(0, 0, 1, 0x20100800)  return }                  // LAHF; SYSCALL NX LM
+    // "Intel(R) Core(TM) Ultra 9 275HX" -- PROVISIONAL(P-010): no report prints it
+    if leaf == 0x80000002 { xe_cpuid_set(0x65746E49, 0x2952286C, 0x726F4320, 0x4D542865)  return }
+    if leaf == 0x80000003 { xe_cpuid_set(0x6C552029, 0x20617274, 0x37322039, 0x00584835)  return }
+    if leaf == 0x80000007 { xe_cpuid_set(0, 0, 0, 0x100)  return }                       // invariant TSC
+    if leaf == 0x80000008 { xe_cpuid_set(0x302A, 0, 0, 0)  return }                      // 42 physical, 48 linear
+    xe_cpuid_set(0, 0, 0, 0)
+}
+
+// THE MTRRs: "memtype pat 0007040600070406 mtrr.def c06", pair 0 "mtrr0
+// 80000000/3ff80000000 type UC" (the 2-4 GiB hole) and pair 3 "mtrr3
+// 8000000000/38000000000 type UC" (512 GiB-1 TiB: the framebuffer's), the
+// masks as the report prints them (bits 12-51) with the valid bit. The rest
+// PROVISIONAL(P-011): ten pairs, the others invalid; the fixed ranges OVMF's.
+fn xe_g815_mtrr_is(uint64 msr) -> uint64 {
+    if msr == 0xFE || msr == 0x2FF || msr == 0x250 || msr == 0x258 || msr == 0x259 { return 1 }
+    if msr >= 0x268 && msr <= 0x26F { return 1 }
+    if msr >= 0x200 && msr <= 0x213 { return 1 }
+    return 0
+}
+fn xe_g815_mtrr_rd(uint64 msr) -> uint64 {
+    if msr == 0xFE { return 0xD0A }
+    if msr == 0x2FF { return 0xC06 }
+    if msr == 0x250 || msr == 0x258 { return 0x0606060606060606 }
+    if msr == 0x200 { return 0x80000000 }
+    if msr == 0x201 { return 0x3FF80000800 }
+    if msr == 0x206 { return 0x8000000000 }
+    if msr == 0x207 { return 0x38000000800 }
+    return 0
+}
+
+// A configuration write to one of the 37 table functions (index i): COMMAND's
+// writable bits -- I/O, memory, bus master, SERR, INTx disable (0x0547) -- are
+// taken, as a function takes them (the boot-5 kernel clears the Wi-Fi's bus mastering
+// after ExitBootServices); 1 when taken, 0 for anything else (the caller
+// stops, named).
+fn xe_g815_cfg_wr(uint64 i, uint64 reg, uint64 size, uint64 v) -> uint64 {
+    if reg != 0x04 || (size != 2 && size != 4) { return 0 }
+    uint64 h = xe_q35_pci + i * 256
+    uint64 old = load16(h + 4)
+    store16(h + 4, (load16(h + 4) & (0 - 0x0547 - 1)) | (v & 0x0547))
+    // an xHCI's: its model hears (the bus-master cut, src/morgana-xhci.kr)
+    uint64 c = 0
+    while c < xx_n {
+        if xx_cfg(c, XXC_G815) != 0 && xx_cfg(c, XXC_KEY) == xe_q35_pci_bdf[i] { xx_command_written(c, old, load16(h + 4)) }
+        c = c + 1
+    }
+    return 1
+}
+// A laptop function's PCI COMMAND, by its bus << 8 | devfn.
+fn xe_g815_command(uint64 key) -> uint64 {
+    uint64 i = 0
+    while i < xe_q35_npci {
+        if xe_q35_pci_bdf[i] == key { return load16(xe_q35_pci + i * 256 + 4) }
+        i = i + 1
+    }
+    return 0
+}
+
+// ExitBootServices on the laptop, as boot 4's hold photo shows the machine
+// after it (m0-boot4-hold.jpg; boot 3's report before it):
+//   the APIC timer is left as it was (lvt.timer 20005 at the handover);
+//   VT-d translation is off on the non-graphics unit ("fc810000 tes 0->0",
+//     where boot 3's report, before the handover, read tes=1) -- and on the
+//     graphics unit too, PROVISIONAL(P-019): the kernel never reads it after;
+//   bus mastering is off on one of the two network functions ("bus master was
+//     on for 1 of 2 network functions"; both were on in the report). Which one
+//     is not shown: the RTL8125, whose firmware network driver would stop it,
+//     PROVISIONAL(P-019).
+fn xe_g815_ebs() {
+    xe_g815_gsts[0] = xe_g815_gsts[0] & 0x7FFFFFFF
+    xe_g815_gsts[1] = xe_g815_gsts[1] & 0x7FFFFFFF
+    store16(xe_rtl_cfg + 4, load16(xe_rtl_cfg + 4) & 0xFFFB)
+    xx_ebs()                                   // the xHCIs: what --xhci-ebs= says (src/morgana-xhci.kr)
+}
+
+// --- what a framebuffer store costs ----------------------------------------------
+// DECLARED, NOT CALIBRATED (the user, 2026-11-13). Each store into the GOP
+// framebuffer is charged virtual time by the effective memory type of the page
+// the guest stored through:
+//   UC: one bus transaction per store -- the boot-5 kernel's frame copy is a byte loop
+//       (krc's memcpy, at the KernRift the stick was built with), so one per
+//       byte: 16.4 M transactions a 2560x1600 frame;
+//   WC: one transaction per 64-byte line, when a store starts a new line;
+//   anything else (RAM, WB): nothing beyond the instruction.
+// A transaction is XE_G815_TXN cycles: 307 at 3.072 GHz, 100 ns -- an uncached
+// posted PCIe write is of that order. The CLAIM IS THE RATIO, 64:1 per byte
+// store (the first estimate's 16:1 assumed 4-byte stores, which the kernel does not
+// make). Boot 4's "about one frame per 4 s" would be ~240 ns a byte: the same
+// order, and the next laptop session's [desk] first frame is the check, not a
+// calibration. The charge advances the virtual clock as Stall does
+// (xe_steps), so every clock sees it.
+static uint64 XE_G815_TXN = 307                  // PROVISIONAL(P-021): the figure; the 64:1 is the claim
+static uint64 xe_wc_line = 0xFFFFFFFFFFFFFFFF
+static uint64 xe_mt_page = 0xFFFFFFFFFFFFFFFF   // the page last typed (address >> xe_mt_shift) ...
+static uint64 xe_mt_shift = 21
+static uint64 xe_mt_pgen = 0                     // ... in this generation
+static uint64 xe_mt_type = 0
+fn xe_g815_fb_charge(uint64 a) {
+    uint64 t = xe_g815_memtype(a)
+    if t == 0 { xe_steps = xe_steps + XE_G815_TXN  return }
+    if t == 1 {
+        if (a >> 6) != xe_wc_line { xe_wc_line = a >> 6  xe_steps = xe_steps + XE_G815_TXN }
+    }
+}
+// The MTRR type at physical a: g815's pairs (xe_g815_mtrr_rd), UC winning an
+// overlap; DEF_TYPE's default (WB) where none matches.
+fn xe_g815_mtrr_type(uint64 a) -> uint64 {
+    uint64 t = 0xC06 & 0xFF
+    uint64 hit = 0
+    uint64 i = 0
+    while i < 10 {
+        uint64 m = xe_g815_mtrr_rd(0x201 + i * 2)
+        if (m & 0x800) != 0 {
+            uint64 b = xe_g815_mtrr_rd(0x200 + i * 2)
+            uint64 fm = m & 0xFFFFFFFFFF000
+            if (a & fm) == (b & fm) {
+                if hit == 0 || (b & 0xFF) == 0 { t = b & 0xFF }
+                hit = 1
+            }
+        }
+        i = i + 1
+    }
+    return t
+}
+// The effective type of a store at a, through the guest's own page tables
+// (CR3, 4 levels): the leaf's PAT index (PAT, PCD, PWT; PAT is bit 12 on a
+// 2 MiB or 1 GiB leaf, bit 7 on a 4 KiB one) into the PAT the guest wrote,
+// combined with the MTRR type as the SDM's "Effective Page-Level Memory Types"
+// table does -- ApexRift's own memtype_effective: under MTRR UC, PAT WC stays
+// WC and every other type is UC; under MTRR WB, the PAT type (UC- is UC).
+// Cached per leaf (1 GiB, 2 MiB or 4 KiB) until CR3, INVLPG or PAT is written.
+// The walk is from the store's address as linear = physical: every mapping
+// ApexRift and the firmware make of the framebuffer is the identity.
+// One entry of a guest page table at physical t (4 KiB-aligned), index i: the
+// table must lie in RAM -- a guest pointing its tables elsewhere is a named
+// stop, never a read of host memory past the guest's (xe_g815_pte_bad).
+static uint64 xe_g815_pte_bad = 0
+fn xe_g815_pte(uint64 t, uint64 i) -> uint64 {
+    uint64 p = (t & 0xFFFFFFFFFF000) + i * 8
+    if xe_in_ram(p, 8) == 0 { xe_g815_pte_bad = 1  return 0 }
+    return load64(xe_mem + p)
+}
+fn xe_g815_memtype(uint64 a) -> uint64 {
+    if (a >> xe_mt_shift) == xe_mt_page && xe_mt_pgen == xe_mt_gen { return xe_mt_type }
+    xe_g815_pte_bad = 0
+    uint64 shift = 30
+    uint64 e = xe_g815_pte(xe_cr3, (a >> 39) & 511)
+    uint64 pat = 0
+    uint64 ok = e & 1
+    if ok != 0 {
+        e = xe_g815_pte(e, (a >> 30) & 511)
+        ok = e & 1
+        if ok != 0 && (e & 0x80) != 0 { pat = (e >> 12) & 1 }
+        else { if ok != 0 {
+            shift = 21
+            e = xe_g815_pte(e, (a >> 21) & 511)
+            ok = e & 1
+            if ok != 0 && (e & 0x80) != 0 { pat = (e >> 12) & 1 }
+            else { if ok != 0 {
+                shift = 12
+                e = xe_g815_pte(e, (a >> 12) & 511)
+                ok = e & 1
+                pat = (e >> 7) & 1
+            } }
+        } }
+    }
+    if xe_g815_pte_bad != 0 { xe_stop_note(XE_G815, "a framebuffer store whose page tables lie outside RAM")  return 0 }
+    if ok == 0 { xe_stop_note(XE_G815, "a framebuffer store through an unmapped page (its memory type is not defined)")  return 0 }
+    uint64 idx = (pat << 2) | (((e >> 4) & 1) << 1) | ((e >> 3) & 1)
+    uint64 pt = (xe_pat >> (idx * 8)) & 7
+    uint64 mt = xe_g815_mtrr_type(a)
+    uint64 t = 0
+    if mt == 0 { if pt == 1 { t = 1 } }
+    else { if mt == 6 { t = pt  if pt == 7 { t = 0 } }
+    else { xe_stop_note(XE_G815, "a framebuffer store under an MTRR type other than UC or WB (not modelled)")  return 0 } }
+    // cached for the leaf's own size (a 4 KiB leaf is not its 2 MiB neighbours')
+    xe_mt_shift = shift  xe_mt_page = a >> shift  xe_mt_pgen = xe_mt_gen  xe_mt_type = t
+    return t
+}

@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/guest/x86/xhci-ref/efi.kr -- the reference driver's UEFI shim: the
+// seven functions core.kr runs on, for morgana-x86 --machine=g815 (the laptop).
+//
+//   COM1 at 0x3F8 for the transcript (tests/guest/x86/uefi.kr's reasons);
+//   PCI configuration through CF8/CFC, as D1 uses it -- g815 takes COMMAND
+//     writes there and refuses ECAM writes;
+//   memory: after ExitBootServices the conventional memory is the OS's, so
+//     sh_alloc bumps through two runs the memory map listed: the largest
+//     below 4 GiB, and the one at or above 4 GiB (`high`: the event ring
+//     segment and the interrupt buffers go there, so AC64's high dwords are
+//     carried). morgana's firmware has no AllocatePages, and nothing here is
+//     allocated before ExitBootServices;
+//   time: the TSC at the rate CPUID 0x15 gives (crystal * ebx / eax), the
+//     clock the laptop's kernel uses after ExitBootServices;
+//   sh_mmio: nothing -- morgana-x86 does not translate, and the firmware's
+//     tables map MMIO.
+
+import "../uefi.kr"
+
+fn sh_out(uint64 c) { wr(c) }
+
+fn sh_cfg_addr(uint64 bdf, uint64 off) -> uint64 { return 0x80000000 | (bdf << 8) | (off & 0xFC) }
+fn sh_cfg_rd(uint64 bdf, uint64 off, uint64 n) -> uint64 {
+    outl(0xCF8, sh_cfg_addr(bdf, off))
+    uint64 v = inl(0xCFC) & 0xFFFFFFFF
+    v = v >> ((off & 3) * 8)
+    if n == 1 { return v & 0xFF }
+    if n == 2 { return v & 0xFFFF }
+    return v
+}
+fn sh_cfg_wr(uint64 bdf, uint64 off, uint64 n, uint64 v) {
+    outl(0xCF8, sh_cfg_addr(bdf, off))
+    if n == 1 { outb(0xCFC + (off & 3), v)  return }
+    if n == 2 { outw(0xCFC + (off & 2), v)  return }
+    outl(0xCFC, v)
+}
+fn sh_mmio(uint64 phys, uint64 len) { }
+
+// --- memory, from the map ExitBootServices was given ---------------------------------
+static uint64 sh_lo = 0                       // the low run's next free byte and end
+static uint64 sh_lo_end = 0
+static uint64 sh_hi = 0
+static uint64 sh_hi_end = 0
+static u64[1] SH_MSIZE
+static u64[1] SH_MKEY
+static u64[1] SH_DSIZE
+static u64[1] SH_DVER
+static u8[16384] SH_MAP
+fn sh_bump(uint64 bytes, uint64 align, uint64 high) -> uint64 {
+    if high != 0 && sh_hi != 0 {
+        uint64 a = (sh_hi + align - 1) & (0 - align)
+        if a + bytes <= sh_hi_end { sh_hi = a + bytes  return a }
+    }
+    uint64 b = (sh_lo + align - 1) & (0 - align)
+    sh_lo = b + bytes
+    if sh_lo > sh_lo_end { wrs("efi shim: out of memory\n")  halt_forever() }
+    return b
+}
+fn sh_alloc(uint64 bytes, uint64 align, uint64 high) -> uint64 {
+    uint64 a = sh_bump(bytes, align, high)
+    uint64 i = 0
+    while i < bytes { store8(a + i, 0)  i = i + 1 }
+    return a
+}
+// GetMemoryMap, choose the two runs, ExitBootServices. 0 on success.
+fn sh_ebs(uint64 image, uint64 st) -> uint64 {
+    uint64 bs = st_bs(st)
+    SH_MSIZE[0] = 16384
+    uint64 s = uefi_call5(load64(bs + 56), SH_MSIZE, SH_MAP, SH_MKEY, SH_DSIZE, SH_DVER)
+    if s != 0 { return s }
+    uint64 o = 0
+    while o + SH_DSIZE[0] <= SH_MSIZE[0] {
+        uint64 d = SH_MAP + o
+        uint64 base = load64(d + 8)
+        uint64 len = load64(d + 24) * 4096
+        if (load32(d) & 0xFFFFFFFF) == 7 {
+            if base >= 0x100000000 { if len > sh_hi_end - sh_hi { sh_hi = base  sh_hi_end = base + len } }
+            else { if base >= 0x100000 && len > sh_lo_end - sh_lo { sh_lo = base  sh_lo_end = base + len } }
+        }
+        o = o + SH_DSIZE[0]
+    }
+    return uefi_call4(load64(bs + 232), image, SH_MKEY[0], 0, 0)
+}
+
+// --- time: the TSC at CPUID 0x15's rate ------------------------------------------------
+static uint64 sh_tsc_hz = 0
+fn sh_rate() {
+    if sh_tsc_hz != 0 { return }
+    uint64 a = cpuid_eax(0x15)
+    uint64 b = 0
+    uint64 l = 0x15
+    asm { "cpuid" } in(l -> rax) out(rbx -> b) clobbers(rcx, rdx)
+    b = b & 0xFFFFFFFF
+    uint64 c = cpuid_ecx(0x15)
+    if a == 0 || b == 0 || c == 0 { sh_tsc_hz = 1000000000  return }
+    sh_tsc_hz = (c * b) / a
+}
+fn sh_now_us() -> uint64 {
+    sh_rate()
+    uint64 t = rdtsc()
+    return (t / sh_tsc_hz) * 1000000 + ((t % sh_tsc_hz) * 1000000) / sh_tsc_hz
+}
+fn sh_usleep(uint64 us) {
+    uint64 end = sh_now_us() + us
+    while sh_now_us() < end { cpu_relax() }
+}

@@ -1,0 +1,12 @@
+--- a/core.kr
++++ b/core.kr
+@@ -452,7 +452,8 @@
+ // else the default IDs (§7.2.2.1.1: 1 FS, 2 LS, 3 HS, 4 SS). 1 FS, 2 LS, 3 HS,
+ // 4 SS; 0 an ID the table lacks.
+ fn xr_speed(uint64 k, uint64 psiv) -> uint64 {
+-    if xr_pr_psic[k] == 0 {
++    // BROKEN (broken-default-psiv.patch): the default speed IDs, PSI table or not
++    if 1 == 1 {
+         if psiv >= 1 && psiv <= 4 { return psiv }
+         return 0
+     }

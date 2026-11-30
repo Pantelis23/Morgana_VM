@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_acpi_witness.kr — the ACPI tables and the PM timer, as numbers.
+//
+// WHAT IT IS FOR. ApexRift's multiboot path finds the RSDP by the legacy scan,
+// reads the MADT (LINT1's NMI entry) and the FADT (the PM timer and the 8042
+// bit), then measures the TSC against the PM timer and calibrates the local
+// APIC timer with that rate. src/morgana-x86.kr builds QEMU's tables and runs a
+// PM timer for exactly that; this prints what a guest reads from them, under
+// QEMU (`-m 512`: SeaBIOS puts the tables at the top of RAM, and so does the
+// emulator) and under the emulator, compared byte for byte.
+//
+//   rsdp_*        where the scan found it, its revision and OEM. NOT where the
+//                 RSDT, FADT and MADT are: SeaBIOS's allocator moves them a few
+//                 bytes with the image it loads (0x1FFE1C4C under the d0 kernel,
+//                 0x1FFE1C52 under this witness), so no address but the RSDP's
+//                 is a property of the machine
+//   rsdt_has_*    the two tables a multiboot ApexRift reads are listed. NOT
+//                 the entry count: QEMU's RSDT also lists an HPET and a WAET,
+//                 which the emulator leaves out on purpose (no HPET here)
+//   facp_*        every FADT field ApexRift or a PM timer reader uses, and the
+//                 ones QEMU fills; not FIRMWARE_CTRL or DSDT, which the emulator
+//                 leaves 0 (no FACS, no AML)
+//   madt          the whole MADT, header and checksum included, in hex
+//   pm_*          the PM timer moves, stays in 24 bits, and runs at 3.579545
+//                 MHz: 35795 PM counts are 10 ms of the APIC timer within 5 %,
+//                 which both machines run at 1 GHz on the PM timer's clock
+//   pm_wraps      it wraps at 2^24: 100 ticks of the 8254 at its slowest
+//                 (18.2 Hz, 5.49 s) span exactly one wrap, which comes every
+//                 4.69 s. A timer that never wrapped, or wrapped at 32 bits,
+//                 says 0 -- and nothing shorter than 4.69 s could tell
+//
+// Then it powers the machine off through the ACPI port.
+
+import "../../ci/.krc/kernrift/std/x86.kr"
+import "../../ci/.krc/kernrift/std/idt.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+static u8[32] WBUF
+fn wrd(uint64 v) {
+    uint64 i = 32
+    if v == 0 { i = i - 1  store8(WBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(WBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    while i < 32 { wr(load8(WBUF + i))  i = i + 1 }
+}
+fn hexd(uint64 d) { if d < 10 { wr(48 + d) } else { wr(87 + d) } }
+fn wrhex(uint64 v) {
+    uint64 sh = 60
+    uint64 started = 0
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 { started = 1 }
+        if sh == 0 { started = 1 }
+        if started != 0 { hexd(d) }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+fn line(uint64 name, uint64 v) { wrs(name)  wr(61)  wrd(v)  wr(10) }
+fn lineh(uint64 name, uint64 v) { wrs(name)  wr(61)  wrhex(v)  wr(10) }
+fn linestr(uint64 name, uint64 p, uint64 n) {
+    wrs(name)  wr(61)
+    uint64 i = 0
+    while i < n { wr(load8(p + i))  i = i + 1 }
+    wr(10)
+}
+
+// The RSDP: "RSD PTR " on a 16-byte boundary in 0xE0000..0xFFFFF with a good
+// 20-byte checksum (ApexRift's acpi_rsdp_scan; the EBDA is empty on both).
+fn sum8(uint64 p, uint64 n) -> uint64 {
+    uint64 s = 0
+    uint64 i = 0
+    while i < n { s = s + load8(p + i)  i = i + 1 }
+    return s & 0xFF
+}
+fn find_rsdp() -> uint64 {
+    uint64 p = 0xE0000
+    while p < 0x100000 {
+        if load64(p) == 0x2052545020445352 {
+            if sum8(p, 20) == 0 { return p }
+        }
+        p = p + 16
+    }
+    return 0
+}
+fn rsdt_find(uint64 rsdt, uint64 sig) -> uint64 {
+    uint64 n = (load32(rsdt + 4) - 36) / 4
+    uint64 i = 0
+    while i < n {
+        uint64 t = load32(rsdt + 36 + i * 4)
+        if load32(t) == sig { return t }
+        i = i + 1
+    }
+    return 0
+}
+
+// The APIC page (see x86_lapic_witness.kr): QEMU translates, the emulator not.
+fn map_apic() {
+    uint64 pd = 0x70000
+    uint64 i = 0
+    while i < 512 { store64(pd + i * 8, 0)  i = i + 1 }
+    store64(pd + 0x1F7 * 8, 0xFEE00000 | 0x93)
+    store64(0x2000 + 3 * 8, pd | 3)
+    write_cr3(read_cr3())
+}
+static uint64 pit_ticks = 0
+fn pt_handle() {
+    pit_ticks = pit_ticks + 1
+    outb(0x20, 0x20)
+}
+@naked
+fn pt_stub() {
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    pt_handle()
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+fn ar(uint64 off) -> uint64 { return load32(0xFEE00000 + off) & 0xFFFFFFFF }
+fn aw(uint64 off, uint64 v) { store32(0xFEE00000 + off, v & 0xFFFFFFFF) }
+
+fn main() -> uint64 {
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+    uint64 rsdp = find_rsdp()
+    lineh("rsdp", rsdp)
+    if rsdp == 0 {
+        wrs("done\n")
+        outw(0x604, 0x2000)
+        return 0
+    }
+    line("rsdp_rev", load8(rsdp + 15))
+    linestr("rsdp_oem", rsdp + 9, 6)
+    uint64 rsdt = load32(rsdp + 16)
+    linestr("rsdt_sig", rsdt, 4)
+    line("rsdt_sum", sum8(rsdt, load32(rsdt + 4)))
+    uint64 f = rsdt_find(rsdt, 0x50434146)
+    uint64 m = rsdt_find(rsdt, 0x43495041)
+    line("rsdt_has_facp", f != 0)
+    line("rsdt_has_apic", m != 0)
+
+    line("facp_len", load32(f + 4))
+    line("facp_rev", load8(f + 8))
+    line("facp_sum", sum8(f, load32(f + 4)))
+    linestr("facp_oem", f + 10, 6)
+    linestr("facp_oemtbl", f + 16, 8)
+    line("facp_int_model", load8(f + 44))
+    line("facp_sci", load16(f + 46))
+    lineh("facp_smi_cmd", load32(f + 48))
+    lineh("facp_acpi_en", load8(f + 52))
+    lineh("facp_acpi_dis", load8(f + 53))
+    lineh("facp_pm1a_evt", load32(f + 56))
+    lineh("facp_pm1a_cnt", load32(f + 64))
+    lineh("facp_pm_tmr", load32(f + 76))
+    lineh("facp_gpe0", load32(f + 80))
+    line("facp_pm1_evt_len", load8(f + 88))
+    line("facp_pm1_cnt_len", load8(f + 89))
+    line("facp_pm_tmr_len", load8(f + 91))
+    line("facp_gpe0_len", load8(f + 92))
+    lineh("facp_lvl2", load16(f + 96))
+    lineh("facp_lvl3", load16(f + 98))
+    lineh("facp_century", load8(f + 108))
+    lineh("facp_flags", load32(f + 112))
+
+    wrs("madt=")
+    uint64 ml = load32(m + 4)
+    uint64 i = 0
+    while i < ml {
+        uint64 b = load8(m + i)
+        hexd(b >> 4)  hexd(b & 15)
+        i = i + 1
+    }
+    wr(10)
+
+    // --- the PM timer ------------------------------------------------------
+    uint64 port = load32(f + 76) & 0xFFFF
+    uint64 a = inl(port)
+    uint64 moved = 0
+    uint64 wide = 0
+    uint64 k = 0
+    while k < 100000 {
+        uint64 b = inl(port)
+        if b != a { moved = 1 }
+        if b > 0xFFFFFF { wide = 1 }
+        k = k + 1
+    }
+    line("pm_moves", moved)
+    line("pm_fits_24_bits", wide == 0)
+    // 35795 PM counts (10 ms) against the APIC timer's count, one-shot and
+    // masked from 0xFFFFFFFF at divide 1: the elapsed count in milliseconds,
+    // rounded. Both clocks are QEMU's virtual clock; here both are this
+    // machine's instruction count.
+    map_apic()
+    aw(0x3E0, 0xB)
+    aw(0x320, 0x10000 | 0xEC)
+    uint64 p0 = inl(port)
+    aw(0x380, 0xFFFFFFFF)
+    loop {
+        uint64 p = inl(port)
+        if ((p - p0) & 0xFFFFFF) >= 35795 { break }
+    }
+    uint64 cur = ar(0x390)
+    aw(0x380, 0)
+    uint64 el = 0xFFFFFFFF - cur
+    // Within 5 %, not rounded to the millisecond: under a loaded host QEMU's two
+    // clocks are the host's, and a deschedule between the last PM read and
+    // the count read moved the rounding (review I-3).
+    line("pm_10ms_is_10ms_of_apic_within_5pct", el >= 9500000 && el <= 10500000)
+
+    // 100 PIT ticks at reload 65536 (54.9 ms each), counting the PM timer's
+    // wraps between them: one read per tick, so a wrap is a read lower than
+    // the one before (a tick is far shorter than the 4.69 s period).
+    idt_init()
+    idt_set_handler(0x20, fn_addr("pt_stub"))
+    idt_load()
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x43, 0x36)
+    outb(0x40, 0)
+    outb(0x40, 0)
+    outb(0x21, 0xFE)
+    uint64 wraps = 0
+    uint64 last = inl(port)
+    while pit_ticks < 100 {
+        sti()
+        asm { "hlt" }
+        cli()
+        uint64 now = inl(port)
+        if now < last { wraps = wraps + 1 }
+        last = now
+    }
+    line("pm_wraps", wraps)
+
+    wrs("done\n")
+    outw(0x604, 0x2000)
+    asm { "hlt" }
+    return 0
+}

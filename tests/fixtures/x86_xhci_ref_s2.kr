@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_xhci_ref_s2.kr -- the reference xHCI driver (tests/guest/x86/xhci-ref/),
+// multiboot build, stages 1-2: the controller, the devices. Compared under QEMU's qemu-xhci +
+// usb-kbd and morgana-x86 --xhci (scripts/xhci-vs-qemu.sh). Powers off at the end.
+import "../guest/x86/xhci-ref/mb.kr"
+import "../guest/x86/xhci-ref/core.kr"
+
+fn main() -> uint64 {
+    xr_snapshot()
+    xr_run(2)
+    outw(0x604, 0x2000)
+    return 0
+}

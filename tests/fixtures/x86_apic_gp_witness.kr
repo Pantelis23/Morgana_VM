@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_apic_gp_witness.kr — the x2APIC and IA32_APIC_BASE rules the SDM answers
+// with #GP, one per run.
+//
+// WHAT IT IS FOR. morgana-x86 delivers no exceptions: where the SDM says #GP it
+// stops and names the rule (XE_GP). Those stops cannot be compared with a
+// machine that delivers the fault, so this asks each machine the question its
+// own way. The guest reads one letter from the serial port and breaks that
+// rule; under KVM (`-accel kvm -cpu qemu64,+x2apic`) the #GP handler prints
+// `GP`, proving the rule is a #GP on a real APIC implementation; under
+// `morgana-x86 --x2apic` the run must stop as a #GP naming the same rule. A
+// letter the guest does not know prints `unknown` and nothing is broken.
+//
+//   a  an x2APIC MSR read (0x802) in xAPIC mode
+//   b  IA32_APIC_BASE with EXTD and not EN
+//   c  x2APIC back to xAPIC
+//   d  disabled straight to x2APIC
+//   e  a read of the x2APIC EOI register (0x80B)
+//   f  a non-zero write to the x2APIC EOI register
+//   g  a non-zero write to the x2APIC ESR (0x828)
+//   h  a write to a read-only x2APIC register (the ID, 0x802)
+//   i  a read of a reserved x2APIC MSR (0x801)
+//   j  an x2APIC write with bits 63:32 set (the TPR)
+//   k  IA32_APIC_BASE with reserved bit 9 set
+//
+// AND REFUSALS THAT ARE NOT #GP, morgana-x86 only (the APIC page is not mapped
+// for QEMU here, and these are stops the model makes by design):
+//   l  the xAPIC page read in x2APIC mode (the SDM: not decoded)
+//   m  an ICR write (IPIs are not modelled: one CPU)
+//   n  a read of an xAPIC register the model does not have (0x40)
+//   o  an xAPIC access narrower than 32 bits
+//   p  the 8259 asserting through a LINT0 in fixed mode (only ExtINT is
+//      modelled; QEMU would turn it into an APIC request for LINT0's vector)
+//   q  the APIC page moved into RAM (1 MiB): this model does not overlay RAM
+//   s  a read of the IOAPIC the MADT describes (0xFEC00000): not modelled
+//
+// AND ONE THAT IS NOT A STOP AT ALL: r arms a periodic APIC timer, clears
+// IA32_APIC_BASE.EN, and halts with IF set. A disabled APIC's timer wakes
+// nothing, and nothing else is armed, so the machine sleeps for ever -- on this
+// machine the orderly `hlt` stop. Before review I-1 the timer still woke the
+// `hlt` here, and the run went on to "no fault".
+//
+// Before the rule, it prints `ok` -- so a run that faulted EARLY (on the setup)
+// is told apart from one that faulted on the rule.
+
+import "../../ci/.krc/kernrift/std/x86.kr"
+import "../../ci/.krc/kernrift/std/idt.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+fn gp_handle() {
+    wrs("GP\n")
+    outw(0x604, 0x2000)
+    loop { asm { "hlt" } }
+}
+@naked
+fn gp_stub() {
+    gp_handle()
+}
+// One byte from the UART, waiting for it.
+fn rd() -> uint64 {
+    while (inb(0x3FD) & 1) == 0 { }
+    return inb(0x3F8)
+}
+fn to_x2() { wrmsr(0x1B, rdmsr(0x1B) | 0xC00) }
+// A periodic APIC timer on 0xEC (no gate needed: it must never be delivered),
+// EN cleared, then `sti; hlt`.
+fn en_off_hlt() {
+    store32(0xFEE003E0, 0xB)
+    store32(0xFEE00320, 0x200EC)
+    store32(0xFEE00380, 100000)
+    wrmsr(0x1B, rdmsr(0x1B) & 0xFFFFFFFFFFFFF7FF)
+    sti()
+    asm { "hlt" }
+    cli()
+}
+// LINT0 fixed on 0x30, unmasked; the 8259 remapped to 0x20 with only IR0 open;
+// the PIT at 100 Hz; then wait with IF set.
+fn lint0_fixed() {
+    store32(0xFEE00350, 0x30)
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x21, 0xFE)
+    outb(0x43, 0x36)
+    outb(0x40, 11931 & 0xFF)
+    outb(0x40, (11931 >> 8) & 0xFF)
+    sti()
+    uint64 k = 0
+    while k < 10000000 { k = k + 1 }
+    cli()
+}
+
+fn main() -> uint64 {
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+    idt_init()
+    idt_set_handler(13, fn_addr("gp_stub"))
+    idt_load()
+    uint64 c = rd()
+    while c < 97 || c > 122 { c = rd() }
+    uint64 base = rdmsr(0x1B)
+    if c == 99 || c == 101 || c == 102 || c == 103 || c == 104 || c == 105 || c == 106 || c == 108 { to_x2() }
+    if c == 100 { wrmsr(0x1B, base & 0xFFFFFFFFFFFFF7FF) }
+    wrs("ok\n")
+    uint64 v = 0
+    if c == 97 { v = rdmsr(0x802) }
+    else { if c == 98 { wrmsr(0x1B, (base & 0xFFFFFFFFFFFFF7FF) | 0x400) }
+    else { if c == 99 { wrmsr(0x1B, (base & 0xFFFFFFFFFFFFFBFF) | 0x800) }
+    else { if c == 100 { wrmsr(0x1B, base | 0xC00) }
+    else { if c == 101 { v = rdmsr(0x80B) }
+    else { if c == 102 { wrmsr(0x80B, 1) }
+    else { if c == 103 { wrmsr(0x828, 1) }
+    else { if c == 104 { wrmsr(0x802, 0) }
+    else { if c == 105 { v = rdmsr(0x801) }
+    else { if c == 106 { wrmsr(0x808, 0x100000000) }
+    else { if c == 107 { wrmsr(0x1B, base | 0x200) }
+    else { if c == 108 { v = load32(0xFEE00030) }
+    else { if c == 109 { store32(0xFEE00300, 0x4000) }
+    else { if c == 110 { v = load32(0xFEE00040) }
+    else { if c == 111 { v = load8(0xFEE00030) }
+    else { if c == 112 { lint0_fixed() }
+    else { if c == 113 { wrmsr(0x1B, 0x100000 | 0x900) }
+    else { if c == 114 { en_off_hlt() }
+    else { if c == 115 { v = load32(0xFEC00000) }
+    else { wrs("unknown\n") } } } } } } } } } } } } } } } } } } }
+    wrs("no fault\n")
+    outw(0x604, 0x2000)
+    asm { "hlt" }
+    return v
+}

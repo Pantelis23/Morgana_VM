@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_lapic_witness.kr — the local APIC (xAPIC), as numbers.
+//
+// WHAT IT IS FOR. src/morgana-x86.kr models a local APIC because ApexRift's
+// x86_64 kernel ticks from the LAPIC timer wherever there is one. This runs
+// under QEMU (TCG, default qemu64: an xAPIC at 0xFEE00000) and under the
+// emulator, and the two transcripts are compared byte for byte -- so every
+// line is a value the machine had to produce.
+//
+// EVERY LINE IS INDEPENDENT OF HOW FAST TIME RUNS. QEMU's APIC timer counts
+// host nanoseconds, the emulator's counts instructions, so nothing printed is
+// a count of time: waits poll the IRR or the TSC, and a counter is printed only
+// where the protocol fixes it (one tick per `sti; hlt`).
+//
+// WHAT IT DOES NOT ASK, ON PURPOSE. QEMU's software APIC departs from the SDM
+// in places the emulator does not follow (it keeps raw LVT writes, never
+// forces the mask while software-disabled, ignores ESR writes, and accepts a
+// vector below 16). Nothing here depends on those. The x2APIC witness, run
+// against KVM, is where the SDM's own answers are checked.
+//
+//   handover lines   what the firmware left: IA32_APIC_BASE, CPUID.1:EDX[9],
+//                    ID, VER, TPR, SVR, the LVTs, the divide and the counts
+//   tpr/ppr          TPR keeps what is written; PPR is TPR with nothing in service
+//   divide           only bits 0, 1 and 3 exist
+//   counting         a masked one-shot from 0xFFFFFFFF counts down, and a
+//                    short one reaches 0 and stays there
+//   ticks/hlts       a periodic timer on 0xEC: one tick per `sti; hlt`
+//   isr/ppr_in       inside the handler 0xEC is in service and PPR is 0xE0
+//   isr_after_eoi    EOI retires it
+//   periodic_cur_*   the periodic count reloads and stays in 0..initial
+//   masked_irr       a masked LVT sets nothing in the IRR
+//   tpr_blocked      TPR 0xF0 holds 0xEC in the IRR with IF set; lowering it
+//                    delivers it
+//   nested           a second 0xEC waits for the first one's EOI
+//   swdis_blocked    SVR[8] clear holds a pending 0xEC; setting it delivers
+//   stray lines      a one-shot on vector 0xF0 into a stub built byte for byte
+//                    as ApexRift's lapic_stray_build builds it: `mov byte
+//                    [rip+rel32], 0xF0` then `jmp` to a common stub that EOIs.
+//                    The immediate FOLLOWS the displacement, so the store's
+//                    address is counted from after it; a decoder that counted
+//                    from before it wrote one byte low (stray_vec=0,
+//                    stray_below=f0), and with no vector the EOI never came
+//   both_pending_*   the 8259 and the APIC both requesting: the 8259 goes first
+//   lint0 lines      the 8259 reaches the CPU through LINT0 only when LINT0 is
+//                    unmasked (ExtINT)
+//   hw-disable lines IA32_APIC_BASE.EN = 0: the MSR reads it back, CPUID.1:EDX[9]
+//                    reads 0, and the 8259 keeps reaching the CPU
+//
+// Then it powers the machine off through the ACPI port.
+
+import "../../ci/.krc/kernrift/std/x86.kr"
+import "../../ci/.krc/kernrift/std/idt.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+static u8[32] WBUF
+fn wrd(uint64 v) {
+    uint64 i = 32
+    if v == 0 { i = i - 1  store8(WBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(WBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    while i < 32 { wr(load8(WBUF + i))  i = i + 1 }
+}
+fn wrhex(uint64 v) {
+    uint64 sh = 60
+    uint64 started = 0
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 { started = 1 }
+        if sh == 0 { started = 1 }
+        if started != 0 { if d < 10 { wr(48 + d) } else { wr(87 + d) } }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+fn line(uint64 name, uint64 v) { wrs(name)  wr(61)  wrd(v)  wr(10) }
+fn lineh(uint64 name, uint64 v) { wrs(name)  wr(61)  wrhex(v)  wr(10) }
+
+// --- the APIC page ---------------------------------------------------------
+// krc's boot stub identity-maps the first GiB only (PML4 0x1000, PDPT 0x2000).
+// QEMU translates, so 0xFEE00000 needs a mapping: PDPT[3] -> a page directory
+// at 0x70000 with one 2 MiB page, uncached. The emulator does not translate and
+// ignores this, which is the same identity it computes anyway.
+static uint64 APIC = 0xFEE00000
+fn map_apic() {
+    uint64 pd = 0x70000
+    uint64 i = 0
+    while i < 512 { store64(pd + i * 8, 0)  i = i + 1 }
+    store64(pd + 0x1F7 * 8, 0xFEE00000 | 0x93)          // P RW PCD PS
+    store64(0x2000 + 3 * 8, pd | 3)
+    uint64 c = read_cr3()
+    write_cr3(c)
+}
+fn ar(uint64 off) -> uint64 { return load32(APIC + off) & 0xFFFFFFFF }
+fn aw(uint64 off, uint64 v) { store32(APIC + off, v & 0xFFFFFFFF) }
+fn isr_has(uint64 v) -> uint64 { return (ar(0x100 + (v >> 5) * 0x10) >> (v & 31)) & 1 }
+fn irr_has(uint64 v) -> uint64 { return (ar(0x200 + (v >> 5) * 0x10) >> (v & 31)) & 1 }
+fn eoi() { aw(0xB0, 0) }
+
+// A wait in TSC cycles. Both machines' TSCs run at 1 GHz or more (QEMU's is
+// the host's, 4.7 GHz here), so 20,000,000 cycles is 4 ms or more: at least
+// four of the 1 ms periods used below.
+fn tsc_wait(uint64 c) {
+    uint64 t0 = rdtsc()
+    while rdtsc() - t0 < c { }
+}
+fn wait_irr(uint64 v) { while irr_has(v) == 0 { } }
+
+static uint64 VEC = 0xEC
+static uint64 PERIOD = 1000000           // initial count: 1 ms at QEMU's 1 GHz. 100 us
+                                         // let a second tick land between the
+                                         // handler's iretq and the `cli` on a
+                                         // loaded host (hlts=4, 3 runs in 15)
+
+// --- the handlers ----------------------------------------------------------
+static uint64 ticks = 0
+static uint64 depth = 0
+static uint64 nested = 0
+static uint64 isr_in = 9
+static uint64 ppr_in = 9
+static uint64 hold = 0
+static uint64 order_on = 0
+static uint64 first_vec = 0
+fn tk_handle() {
+    if order_on != 0 { if first_vec == 0 { first_vec = VEC } }
+    depth = depth + 1
+    if depth > 1 { nested = nested + 1 }
+    ticks = ticks + 1
+    isr_in = isr_has(VEC)
+    ppr_in = ar(0xA0)
+    if hold != 0 {
+        hold = 0
+        // The timer keeps running: wait until the next 0xEC is requested, then
+        // open IF. It is the same priority class as the one in service, so it
+        // must wait for the EOI below.
+        wait_irr(VEC)
+        sti()
+        tsc_wait(200000)
+        cli()
+    }
+    eoi()
+    depth = depth - 1
+}
+static uint64 pit_ticks = 0
+fn pt_handle() {
+    if order_on != 0 { if first_vec == 0 { first_vec = 0x20 } }
+    pit_ticks = pit_ticks + 1
+    outb(0x20, 0x20)
+}
+
+@naked
+fn tk_stub() {
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    tk_handle()
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+@naked
+fn pt_stub() {
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    pt_handle()
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+
+// --- the stray stub --------------------------------------------------------
+// STRAYBUF[8] is the byte the stub writes; STRAYBUF[7], the one below it, must
+// stay 0. The stub lives in STUB, built at run time, and ends in a jump to
+// sy_stub, which records the vector and EOIs.
+static u8[16] STRAYBUF
+static u8[64] STUB
+static uint64 stray_n = 0
+static uint64 stray_v = 0
+fn sy_handle() {
+    stray_n = stray_n + 1
+    stray_v = load8(STRAYBUF + 8)
+    if isr_has(0xF0) != 0 { eoi() }
+}
+@naked
+fn sy_stub() {
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    sy_handle()
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+// lapic_stray_build, verbatim in effect: C6 05 <rel32> <v>, E9 <rel32>, int3s.
+fn stray_build(uint64 p, uint64 v, uint64 common) {
+    uint64 r1 = (STRAYBUF + 8) - (p + 7)
+    store8(p + 0, 0xC6)
+    store8(p + 1, 0x05)
+    store8(p + 2, r1 & 0xFF)
+    store8(p + 3, (r1 >> 8) & 0xFF)
+    store8(p + 4, (r1 >> 16) & 0xFF)
+    store8(p + 5, (r1 >> 24) & 0xFF)
+    store8(p + 6, v & 0xFF)
+    uint64 r2 = common - (p + 12)
+    store8(p + 7, 0xE9)
+    store8(p + 8, r2 & 0xFF)
+    store8(p + 9, (r2 >> 8) & 0xFF)
+    store8(p + 10, (r2 >> 16) & 0xFF)
+    store8(p + 11, (r2 >> 24) & 0xFF)
+    uint64 k = 12
+    while k < 16 { store8(p + k, 0xCC)  k = k + 1 }
+}
+
+fn timer_off() {
+    aw(0x320, 0x10000 | VEC)
+    aw(0x380, 0)
+}
+
+fn main() -> uint64 {
+    // THE 8259 IS SILENCED FIRST. SeaBIOS leaves the PIT running at 18.2 Hz
+    // into an open IR0 on vector 8, and LINT0 open (ExtINT): on a loaded host
+    // more than one BIOS period passes before the first `sti` below, and the
+    // pending tick lands on vector 8, which has no gate -- measured with
+    // `-d int`, 24 runs in parallel: v=08, #GP err 0x42 (IDT entry 8), #DF.
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+    idt_init()
+    idt_set_handler(VEC, fn_addr("tk_stub"))
+    idt_set_handler(0x20, fn_addr("pt_stub"))
+    idt_load()
+    map_apic()
+
+    // --- what the firmware left -------------------------------------------
+    lineh("apic_base", rdmsr(0x1B))
+    line("cpuid_apic", (cpuid_edx(1) >> 9) & 1)
+    lineh("id", ar(0x20))
+    lineh("ver", ar(0x30))
+    lineh("tpr", ar(0x80))
+    lineh("svr", ar(0xF0))
+    lineh("lvt_timer", ar(0x320))
+    lineh("lint0", ar(0x350))
+    lineh("lint1", ar(0x360))
+    lineh("lvt_err", ar(0x370))
+    lineh("divide", ar(0x3E0))
+    lineh("init", ar(0x380))
+    lineh("cur", ar(0x390))
+    lineh("isr7", ar(0x170))
+    lineh("irr7", ar(0x270))
+
+    // --- the registers ----------------------------------------------------
+    aw(0xF0, 0x1FF)
+    lineh("svr_on", ar(0xF0))
+    aw(0x80, 0x35)
+    lineh("tpr_rw", ar(0x80))
+    lineh("ppr", ar(0xA0))
+    aw(0x80, 0)
+    aw(0x3E0, 0xFFFFFFFF)
+    lineh("divide_rw", ar(0x3E0))
+    aw(0x3E0, 0xB)
+    aw(0x320, 0x10000 | VEC)
+    lineh("lvt_masked", ar(0x320))
+    aw(0x380, 0xFFFFFFFF)
+    uint64 c1 = ar(0x390)
+    tsc_wait(20000)
+    uint64 c2 = ar(0x390)
+    line("counting", c1 < 0xFFFFFFFF && c2 < c1 && c2 != 0)
+    lineh("init_rw", ar(0x380))
+    aw(0x380, 1000)
+    while ar(0x390) != 0 { }
+    tsc_wait(20000)
+    line("oneshot_stays_0", ar(0x390) == 0)
+    line("masked_oneshot_irr", irr_has(VEC))
+    timer_off()
+
+    // --- the periodic timer, delivered ------------------------------------
+    aw(0x320, 0x20000 | VEC)
+    aw(0x380, PERIOD)
+    lineh("lvt_periodic", ar(0x320))
+    uint64 hlts = 0
+    while ticks < 5 {
+        asm { "sti" }
+        asm { "hlt" }
+        cli()
+        hlts = hlts + 1
+    }
+    line("ticks", ticks)
+    line("hlts", hlts)
+    line("isr_in_handler", isr_in)
+    lineh("ppr_in_handler", ppr_in)
+    line("isr_after_eoi", isr_has(VEC))
+    // The periodic count reloads: across several periods it never leaves
+    // 0..initial (a count that ran on past 0 would wrap to near 2^32).
+    uint64 inr = 1
+    uint64 t1 = rdtsc()
+    while rdtsc() - t1 < 20000000 {
+        if ar(0x390) > PERIOD { inr = 0 }
+    }
+    line("periodic_cur_in_range", inr)
+
+    // a pending tick, held by the mask: wait it out with IF set
+    aw(0x320, 0x30000 | VEC)
+    tsc_wait(200000)
+    // a tick may have been requested before the mask landed: take it first
+    sti()
+    tsc_wait(200000)
+    cli()
+    uint64 t0 = ticks
+    tsc_wait(20000000)
+    line("masked_irr", irr_has(VEC))
+    sti()
+    tsc_wait(200000)
+    cli()
+    line("masked_delta", ticks - t0)
+
+    // --- TPR holds it -----------------------------------------------------
+    aw(0x80, 0xF0)
+    aw(0x320, 0x20000 | VEC)
+    wait_irr(VEC)
+    t0 = ticks
+    sti()
+    tsc_wait(200000)
+    cli()
+    line("tpr_blocked_delta", ticks - t0)
+    line("tpr_blocked_irr", irr_has(VEC))
+    lineh("tpr_blocked_ppr", ar(0xA0))
+    aw(0x80, 0)
+    sti()
+    asm { "nop" }
+    cli()
+    line("tpr_lowered_delivers", ticks > t0)
+
+    // --- the same class waits for EOI -------------------------------------
+    hold = 1
+    while hold != 0 {
+        sti()
+        asm { "hlt" }
+        cli()
+    }
+    line("nested", nested)
+
+    // --- software-disabled ------------------------------------------------
+    // The tick is requested FIRST: the SDM masks every LVT when SVR[8] is
+    // cleared (QEMU does not), so waiting for one after it would never end.
+    wait_irr(VEC)
+    aw(0xF0, 0x0FF)
+    t0 = ticks
+    sti()
+    tsc_wait(200000)
+    cli()
+    line("swdis_blocked_delta", ticks - t0)
+    aw(0xF0, 0x1FF)
+    sti()
+    asm { "nop" }
+    cli()
+    line("swen_delivers", ticks > t0)
+    timer_off()
+    sti()
+    tsc_wait(200000)
+    cli()
+
+    // --- a stray, through a stub built the way ApexRift builds one ---------
+    uint64 stub = (STUB + 15) & 0xFFFFFFFFFFFFFFF0
+    stray_build(stub, 0xF0, fn_addr("sy_stub"))
+    idt_set_handler(0xF0, stub)
+    aw(0x320, 0xF0)                              // one-shot, unmasked, 0xF0
+    aw(0x380, PERIOD)
+    while stray_n == 0 {
+        sti()
+        asm { "hlt" }
+        cli()
+    }
+    line("stray_n", stray_n)
+    lineh("stray_vec", stray_v)
+    lineh("stray_below", load8(STRAYBUF + 7))
+    line("stray_isr_after", isr_has(0xF0))
+    timer_off()
+
+    // --- the 8259 through LINT0 --------------------------------------------
+    // LINT0 IS MASKED BEFORE THE 8259 IS STARTED, as ApexRift's clock_init
+    // orders it. QEMU does not withdraw an INTR already raised when LINT0 is
+    // masked afterwards, and the next `sti` then takes vector -1: a #GP
+    // (measured: `-d int` shows v=ffffffff, then 0d, then 08).
+    aw(0x350, 0x10700)
+    lineh("lint0_masked", ar(0x350))
+    outb(0x20, 0x11)
+    outb(0xA0, 0x11)
+    outb(0x21, 0x20)
+    outb(0xA1, 0x28)
+    outb(0x21, 0x04)
+    outb(0xA1, 0x02)
+    outb(0x21, 0x01)
+    outb(0xA1, 0x01)
+    outb(0x21, 0xFE)
+    outb(0xA1, 0xFF)
+    outb(0x43, 0x36)
+    outb(0x40, 11931 & 0xFF)
+    outb(0x40, (11931 >> 8) & 0xFF)
+    sti()
+    tsc_wait(200000000)
+    cli()
+    line("lint0_masked_pit_ticks", pit_ticks)
+    aw(0x350, 0x700)
+    while pit_ticks < 3 {
+        sti()
+        asm { "hlt" }
+        cli()
+    }
+    line("lint0_extint_pit_ticks", pit_ticks)
+    // BOTH AT ONCE: IRQ0 requested at the 8259 (its IRR, through OCW3) and 0xEC
+    // in the APIC's IRR, with IF clear. QEMU hands the core the 8259's first
+    // (cpu_get_pic_interrupt: ExtINT ignores the APIC's priority).
+    outb(0x20, 0x0A)
+    while (inb(0x20) & 1) == 0 { }
+    aw(0x320, VEC)
+    aw(0x380, 1000)
+    wait_irr(VEC)
+    order_on = 1
+    sti()
+    asm { "nop" }
+    asm { "nop" }
+    cli()
+    order_on = 0
+    lineh("both_pending_first", first_vec)
+    timer_off()
+
+    // --- the APIC disabled in IA32_APIC_BASE (QEMU cannot re-enable it, so
+    // this is last) ----------------------------------------------------------
+    // LINT0 STAYS OPEN. The SDM routes INTR straight to the core once EN is
+    // clear, but QEMU still applies LINT0's mask to the 8259 (pic_irq_request),
+    // so a masked LINT0 here would hang QEMU and prove nothing either way.
+    uint64 p0 = pit_ticks
+    wrmsr(0x1B, rdmsr(0x1B) & 0xFFFFFFFFFFFFF7FF)
+    lineh("apic_base_off", rdmsr(0x1B))
+    line("cpuid_apic_off", (cpuid_edx(1) >> 9) & 1)
+    while pit_ticks < p0 + 3 {
+        sti()
+        asm { "hlt" }
+        cli()
+    }
+    line("hwdis_pit_ticks", pit_ticks - p0)
+
+    wrs("done\n")
+    outw(0x604, 0x2000)
+    asm { "hlt" }
+    return 0
+}

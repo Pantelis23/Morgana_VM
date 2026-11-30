@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_x2apic_witness.kr — the local APIC in x2APIC mode, as numbers.
+//
+// WHAT IT IS FOR. The laptop ApexRift is built for hands over its APIC in
+// x2APIC mode, enabled and locked, so the kernel reaches every register through
+// MSRs 0x800+. QEMU's TCG has no x2APIC at all; KVM does. This runs under QEMU
+// with `-accel kvm -cpu qemu64,+x2apic` and under `morgana-x86 --x2apic`, and the
+// transcripts are compared byte for byte. KVM's APIC follows the SDM where
+// QEMU's software APIC does not, so the SDM-only rules live here.
+//
+// WHAT IT STEERS AROUND, MEASURED ON THIS HOST (AMD, KVM):
+//   * the TPR's low nibble: KVM keeps only the class (0x35 reads 0x30), so the
+//     TPR values written here are whole classes;
+//   * an interrupt already in the IRR when SVR[8] is cleared: KVM delivers it,
+//     QEMU's TCG holds it, and the SDM says it is "held"; not asked here;
+//   * the in-kernel 8259/PIT: not used here at all;
+//   * an LVT's bit 12, Delivery Status: read-only in the SDM, kept by KVM.
+// AND IT ASKS NOTHING THAT IS A #GP: the emulator stops on one (it delivers no
+// exceptions) where KVM delivers it. A #GP handler prints `GP` and powers off,
+// so a fault under KVM ends the transcript visibly instead of hanging.
+//
+//   x2_*              entering x2APIC (EN|EXTD), the ID and the LDR it derives
+//   kept_*            what the xAPIC -> x2APIC switch keeps: SVR, LINT0, LINT1
+//   svr_off_*         clearing SVR[8] sets every LVT's mask, and an LVT written
+//                     while it is clear stays masked (SDM; QEMU's TCG does not)
+//   lvt_*_bits        the LVTs keep only their defined bits
+//   esr_*             the ESR reads 0 after the write that latches it
+//   ticks/hlts        a periodic tick on 0xEC through MSR 0x838/0x832, EOI by
+//                     MSR 0x80B
+//   self_ipi_*        SELF IPI (MSR 0x83F) on 0xF1: delivered, in service in
+//                     its handler, retired by EOI
+//   off_*             clearing EN from x2APIC (legal): IA32_APIC_BASE and
+//                     CPUID.1:EDX[9]
+//   again_*           EN again, then EXTD: the registers come back as they
+//                     were (KVM; the SDM leaves it implementation-defined, and
+//                     QEMU's TCG cannot re-enable at all)
+//
+// Then it powers the machine off through the ACPI port.
+
+import "../../ci/.krc/kernrift/std/x86.kr"
+import "../../ci/.krc/kernrift/std/idt.kr"
+
+fn wr(uint64 c) { outb(0x3F8, c) }
+fn wrs(uint64 s) {
+    uint64 i = 0
+    while load8(s + i) != 0 { wr(load8(s + i))  i = i + 1 }
+}
+static u8[32] WBUF
+fn wrd(uint64 v) {
+    uint64 i = 32
+    if v == 0 { i = i - 1  store8(WBUF + i, 48) }
+    while v != 0 {
+        i = i - 1
+        store8(WBUF + i, 48 + (v % 10))
+        v = v / 10
+    }
+    while i < 32 { wr(load8(WBUF + i))  i = i + 1 }
+}
+fn wrhex(uint64 v) {
+    uint64 sh = 60
+    uint64 started = 0
+    while sh < 64 {
+        uint64 d = (v >> sh) & 15
+        if d != 0 { started = 1 }
+        if sh == 0 { started = 1 }
+        if started != 0 { if d < 10 { wr(48 + d) } else { wr(87 + d) } }
+        if sh == 0 { sh = 64 } else { sh = sh - 4 }
+    }
+}
+fn line(uint64 name, uint64 v) { wrs(name)  wr(61)  wrd(v)  wr(10) }
+fn lineh(uint64 name, uint64 v) { wrs(name)  wr(61)  wrhex(v)  wr(10) }
+
+// x2APIC register `off` (the xAPIC offset): MSR 0x800 + off / 16.
+fn xr(uint64 off) -> uint64 { return rdmsr(0x800 + (off >> 4)) }
+fn xw(uint64 off, uint64 v) { wrmsr(0x800 + (off >> 4), v) }
+fn isr_has(uint64 v) -> uint64 { return (xr(0x100 + (v >> 5) * 0x10) >> (v & 31)) & 1 }
+fn irr_has(uint64 v) -> uint64 { return (xr(0x200 + (v >> 5) * 0x10) >> (v & 31)) & 1 }
+fn to_x2_again() { wrmsr(0x1B, rdmsr(0x1B) | 0xC00) }
+fn tsc_wait(uint64 c) {
+    uint64 t0 = rdtsc()
+    while rdtsc() - t0 < c { }
+}
+
+static uint64 VEC = 0xEC
+static uint64 PERIOD = 1000000
+
+static uint64 ticks = 0
+static uint64 isr_in = 9
+static uint64 ppr_in = 9
+fn tk_handle() {
+    ticks = ticks + 1
+    isr_in = isr_has(VEC)
+    ppr_in = xr(0xA0)
+    xw(0xB0, 0)
+}
+static uint64 ipi_n = 0
+static uint64 ipi_isr = 9
+fn ip_handle() {
+    ipi_n = ipi_n + 1
+    ipi_isr = isr_has(0xF1)
+    xw(0xB0, 0)
+}
+// #GP has an error code: the handler never returns, so the frame's shape does
+// not matter -- it says so and powers off.
+fn gp_handle() {
+    wrs("GP\n")
+    outw(0x604, 0x2000)
+    loop { asm { "hlt" } }
+}
+
+@naked
+fn tk_stub() {
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    tk_handle()
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+@naked
+fn ip_stub() {
+    asm { "push rax" }
+    asm { "push rbx" }
+    asm { "push rcx" }
+    asm { "push rdx" }
+    asm { "push rsi" }
+    asm { "push rdi" }
+    asm { "push rbp" }
+    asm { "push r8" }
+    asm { "push r9" }
+    asm { "push r10" }
+    asm { "push r11" }
+    asm { "push r12" }
+    asm { "push r13" }
+    asm { "push r14" }
+    asm { "push r15" }
+    ip_handle()
+    asm { "pop r15" }
+    asm { "pop r14" }
+    asm { "pop r13" }
+    asm { "pop r12" }
+    asm { "pop r11" }
+    asm { "pop r10" }
+    asm { "pop r9" }
+    asm { "pop r8" }
+    asm { "pop rbp" }
+    asm { "pop rdi" }
+    asm { "pop rsi" }
+    asm { "pop rdx" }
+    asm { "pop rcx" }
+    asm { "pop rbx" }
+    asm { "pop rax" }
+    asm { "iretq" }
+}
+@naked
+fn gp_stub() {
+    gp_handle()
+}
+
+fn main() -> uint64 {
+    outb(0x21, 0xFF)
+    outb(0xA1, 0xFF)
+    idt_init()
+    idt_set_handler(13, fn_addr("gp_stub"))
+    idt_set_handler(VEC, fn_addr("tk_stub"))
+    idt_set_handler(0xF1, fn_addr("ip_stub"))
+    idt_load()
+
+    line("cpuid_x2apic", (cpuid_ecx(1) >> 21) & 1)
+    uint64 base = rdmsr(0x1B)
+    lineh("apic_base", base)
+    wrmsr(0x1B, base | 0xC00)
+    lineh("x2_apic_base", rdmsr(0x1B))
+    lineh("x2_id", xr(0x20))
+    lineh("x2_ldr", xr(0xD0))
+    lineh("kept_svr", xr(0xF0))
+    lineh("kept_lint0", xr(0x350))
+    lineh("kept_lint1", xr(0x360))
+
+    xw(0x80, 0x30)
+    lineh("tpr", xr(0x80))
+    lineh("ppr", xr(0xA0))
+    xw(0x80, 0)
+
+    // --- the LVTs keep only their defined bits -----------------------------
+    // Every bit but 12 (Delivery Status) and, for the timer, 18 (TSC-deadline,
+    // not offered). Bit 12 is read-only in the SDM, but KVM keeps a 1 written
+    // there (measured: 0x310ff), so it is not asked.
+    xw(0x320, 0xFFFBEFFF)
+    lineh("lvt_timer_bits", xr(0x320))
+    xw(0x370, 0xFFFFEFFF)
+    lineh("lvt_err_bits", xr(0x370))
+    xw(0x370, 0x10000 | 0xFE)
+    xw(0x3E0, 0xFFFFFFFF)
+    lineh("divide_bits", xr(0x3E0))
+    xw(0x3E0, 0xB)
+
+    // --- SVR[8] clear masks every LVT --------------------------------------
+    xw(0x320, VEC)                           // unmasked, one-shot, count 0: idle
+    xw(0xF0, 0xFF)
+    lineh("svr_off_lvt_timer", xr(0x320))
+    lineh("svr_off_lint0", xr(0x350))
+    xw(0x320, VEC)
+    lineh("svr_off_write_stays_masked", xr(0x320))
+    xw(0xF0, 0x1FF)
+    lineh("svr_on_lvt_timer", xr(0x320))
+
+    // --- the ESR -----------------------------------------------------------
+    xw(0x280, 0)
+    lineh("esr", xr(0x280))
+
+    // --- the periodic tick ---------------------------------------------------
+    xw(0x320, 0x20000 | VEC)
+    xw(0x380, PERIOD)
+    uint64 hlts = 0
+    while ticks < 5 {
+        asm { "sti" }
+        asm { "hlt" }
+        cli()
+        hlts = hlts + 1
+    }
+    xw(0x320, 0x10000 | VEC)
+    xw(0x380, 0)
+    sti()
+    tsc_wait(2000000)
+    cli()
+    line("ticks", ticks)
+    line("hlts", hlts)
+    line("isr_in_handler", isr_in)
+    lineh("ppr_in_handler", ppr_in)
+    line("isr_after_eoi", isr_has(VEC))
+    line("cur_after_stop", xr(0x390))
+
+    // --- SELF IPI -----------------------------------------------------------
+    xw(0x3F0, 0xF1)
+    line("self_ipi_irr", irr_has(0xF1))
+    sti()
+    asm { "nop" }
+    cli()
+    line("self_ipi_n", ipi_n)
+    line("self_ipi_isr_in_handler", ipi_isr)
+    line("self_ipi_isr_after", isr_has(0xF1))
+
+    // --- x2APIC -> disabled ------------------------------------------------
+    xw(0x80, 0x30)                           // for the reset check below
+    wrmsr(0x1B, rdmsr(0x1B) & 0xFFFFFFFFFFFFF3FF)
+    lineh("off_apic_base", rdmsr(0x1B))
+    line("off_cpuid_apic", (cpuid_edx(1) >> 9) & 1)
+
+    // --- and back: disabled -> xAPIC -> x2APIC --------------------------------
+    // The SDM says clearing EN "may" lose prior initialisation. KVM keeps it:
+    // TPR 0x30, SVR 0x1FF and the LVTs come back as they were left.
+    wrmsr(0x1B, (rdmsr(0x1B) & 0xFFFFFFFFFFFFF3FF) | 0x800)
+    to_x2_again()
+    lineh("again_apic_base", rdmsr(0x1B))
+    lineh("again_svr", xr(0xF0))
+    lineh("again_tpr", xr(0x80))
+    lineh("again_lint0", xr(0x350))
+    lineh("again_lvt_timer", xr(0x320))
+
+    wrs("done\n")
+    outw(0x604, 0x2000)
+    asm { "hlt" }
+    return 0
+}

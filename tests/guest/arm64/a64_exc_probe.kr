@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// tests/guest/arm64/a64_exc_probe.kr -- what PSTATE an exception handler runs
+// with, printed from inside it, for comparison with QEMU.
+//
+// Taking ANY exception to EL1 -- an SVC, a synchronous fault, an IRQ --
+// sets the level to EL1, selects SP_EL1, and sets all four of PSTATE.{D,A,I,F}
+// (ARM ARM, "PSTATE on taking an exception to AArch64"). The fixtures that
+// import this take one exception each and print, from the handler (the guest
+// library's a64_fault_after_report hook):
+//
+//   CurrentEL    the level the handler runs at
+//   DAIF         the masks it runs with
+//   stack        whether the handler's SP lies in the PROGRAM's stack, and
+//                whether that stack's fill pattern survived
+//
+// Values only, never verdicts: test.sh compares the transcript with QEMU's.
+// Found by ApexRift (2026-11-23): its a64emu, morgana-a64's ancestor, left DAIF as it
+// was on an SVC or fault, and took an IRQ from EL0 without leaving EL0.
+import "../../../ci/.krc/kernrift/std/uart_pl011.kr"
+import "../../../ci/.krc/kernrift/std/cstr.kr"
+import "a64_vectors.kr"
+
+fn puts(uint64 p) { write(1, p, str_len(p)) }
+fn nl() { pl011_putc(10) }
+fn put_hex(uint64 v) {
+    puts("0x")
+    uint64 i = 0
+    while i < 16 {
+        uint64 nyb = (v >> (60 - i * 4)) & 15
+        if nyb < 10 { pl011_putc(48 + nyb) } else { pl011_putc(87 + nyb) }
+        i = i + 1
+    }
+}
+
+fn probe_daif() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, daif" } out(x0 -> r)
+    return r
+}
+fn probe_currentel() -> uint64 {
+    uint64 r = 0
+    asm { "mrs x0, currentel" } out(x0 -> r)
+    return r
+}
+fn probe_sp() -> uint64 {
+    uint64 r = 0
+    asm { "mov x0, sp" } out(x0 -> r)
+    return r
+}
+
+// The program's stack, filled with 0xA5 before the drop to EL0. A handler that
+// runs on SP_EL0 instead of SP_EL1 pushes its frames into it.
+static u8[4096] PROBE_STACK
+static uint64 probe_stack_used = 0
+fn probe_stack_fill() {
+    uint64 i = 0
+    while i < 4096 { store8(PROBE_STACK + i, 0xA5)  i = i + 1 }
+    probe_stack_used = 1
+}
+fn probe_stack_top() -> uint64 { return (PROBE_STACK + 4096) & 0xFFFFFFFFFFFFFFF0 }
+fn probe_stack_intact() -> uint64 {
+    uint64 i = 0
+    while i < 4096 {
+        if load8(PROBE_STACK + i) != 0xA5 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn probe_report() {
+    uint64 daif = probe_daif()
+    uint64 el = probe_currentel()
+    uint64 sp = probe_sp()
+    puts("  handler CurrentEL ")  put_hex(el)  nl()
+    puts("  handler DAIF      ")  put_hex(daif)  nl()
+    if probe_stack_used != 0 {
+        puts("  handler SP in the program's stack: ")
+        if sp >= PROBE_STACK && sp <= PROBE_STACK + 4096 { puts("yes") } else { puts("no") }
+        nl()
+        puts("  program's stack untouched: ")
+        if probe_stack_intact() != 0 { puts("yes") } else { puts("no") }
+        nl()
+    }
+    puts("PROBE DONE")  nl()
+}
+
+// Drop to EL0 at `entry` on the probe stack, with SPSR_EL1 = 0: EL0t, and all
+// of DAIF clear, so an IRQ can reach the program.
+// @naked binds to the next fn: nothing may go between it and probe_el0_enter.
+@naked
+fn probe_el0_enter(uint64 entry, uint64 sp) {
+    asm { "msr sp_el0, x1" }
+    asm { "msr elr_el1, x0" }
+    asm { "movz x9, #0" }
+    asm { "msr spsr_el1, x9" }
+    asm { "eret" }
+}
+
+// A two-word EL0 program built at run time: `insn`, then `b .`.
+static u8[64] PROBE_CODE
+fn probe_el0_code(uint64 insn) -> uint64 {
+    uint64 p = (PROBE_CODE + 3) & 0xFFFFFFFFFFFFFFFC
+    store32(p + 0, insn)
+    store32(p + 4, 0x14000000)
+    a64_vec_sync_icache(p, 8)
+    return p
+}

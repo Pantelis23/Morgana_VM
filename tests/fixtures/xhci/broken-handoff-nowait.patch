@@ -1,0 +1,18 @@
+--- a/core.kr
++++ b/core.kr
+@@ -340,13 +340,9 @@
+         uint64 la = xr_bar + xr_leg
+         uint64 t0 = sh_now_us()
+         if ((xr_r32(la) >> 16) & 1) != 0 {
++            // BROKEN (tests/fixtures/xhci/broken-handoff-nowait.patch): asks,
++            // and does not wait for the answer
+             xr_w32(la, xr_r32(la) | 0x1000000)
+-            uint64 end = t0 + 1000000
+-            while ((xr_r32(la) >> 16) & 1) != 0 && sh_now_us() < end { sh_usleep(10) }
+-            if ((xr_r32(la) >> 16) & 1) != 0 {
+-                xr_err(475, "handoff timeout")
+-                xr_w32(la, (xr_r32(la) & 0xFFFEFFFF) | 0x1000000)
+-            }
+         }
+         // the SMI enables off, the RW1C SMI status bits cleared (§7.1.2)
+         xr_w32(la + 4, 0xE0000000)

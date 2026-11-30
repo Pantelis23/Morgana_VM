@@ -1,0 +1,15 @@
+# The known-bad (2026-11-13): the boot-5 kernel with ONLY the GOP
+# framebuffer PDE's PAT bit reverted (0x1083 -> 0x83), PAT programming left in
+# place -- boot 4's condition, PAT index 0 WB under MTRR3 UC: UC. Applied to a
+# git archive copy by scripts/apexrift-build.sh, never committed in ApexRift.
+--- a/core/uefi.kr
++++ b/core/uefi.kr
+@@ -701,7 +701,7 @@
+     a = lo
+     while a < hi {
+         uint64 pdea = uefi_pde_at(pt, a)
+-        store64(pdea, pde_make_wc(load64(pdea)))
++        store64(pdea, pde_make_wc(load64(pdea)) & ~PDE_PAT)   // KNOWN-BAD (Morgana_VM test fixture): the PAT bit reverted
+         a = a + 0x200000
+     }
+     uefi_fbwc_pde = load64(uefi_pde_at(pt, lo))

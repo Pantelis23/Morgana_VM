@@ -1,0 +1,11 @@
+# The differences scripts/report-diff.py forgives between the boot-5 kernel's +diag build
+# under morgana-x86 --machine=g815 and the laptop's boot 5 (tests/fixtures/g815/
+# boot5-REPORT.TXT). CLASS<TAB>REGEX<TAB>REASON; each names one reference line,
+# and only its (?P<...>) fields may differ. test.sh counts the entries: adding
+# one means changing that number with an argument, never in passing.
+measured	^  apic regs .* cur (?P<cur>[0-9a-f]+) div 	the APIC timer's current count, read at whatever instant the report reached it
+measured	^  apic timer +cur (?P<a>\d+) -> (?P<b>\d+) across 1 ms Stall$	two current counts either side of a Stall: when they are read is measured, their difference is the rate (checked in the Task 5 rate row)
+measured	^  pmtmr +(?P<a>\d+) -> (?P<b>\d+) \(\+(?P<d>\d+)\) across 1 ms Stall$	PM timer reads either side of a 1 ms Stall: the start is arbitrary and the delta reflects the firmware Stall's own accuracy
+measured	^  hpet .* counter (?P<a>\d+) -> (?P<b>\d+)$	the HPET main counter, read twice at arbitrary instants; the fixed fields before it are compared
+measured	^  tsc +(?P<hz>\d+) Hz across a 50 ms Stall   pmtmr says (?P<pm>\d+)   hpet says (?P<hp>\d+)$	the TSC rate as measured against the Stall, the PM timer and the HPET: measurements (their ratios are checked in the Task 5 rate row)
+measured	^  tsc raw +pm (?P<p0>\d+) -> (?P<p1>\d+) in (?P<pc>\d+) cycles   hpet (?P<h0>\d+) -> (?P<h1>\d+) in (?P<hc>\d+) cycles$	the raw counter reads behind the tsc line's rates, all taken at arbitrary instants

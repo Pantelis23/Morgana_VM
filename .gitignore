@@ -1,0 +1,9 @@
+build/
+ci/.krc/
+
+# The laptop's ACPI tables are ASUS's firmware: fetched (scripts/g815-fetch.sh), never committed.
+tests/fixtures/g815/acpi/
+
+# The design notes, plans and review records are private: kept locally, never published.
+docs/superpowers/
+AGENT_STARTER.md

@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_gop_witness.kr — the Graphics Output Protocol OVMF hands an
+// application on QEMU q35 with `-vga std`, and the framebuffer behind it.
+// Run with GOP=1 (scripts/uefi-vs-ovmf.sh): QEMU -vga std against
+// morgana-x86 --uefi --gop. Compared from `---`.
+//
+// What ApexRift reads (core/uefi.kr uefi_find_gop): Mode's FrameBufferBase,
+// Info's resolution and PixelsPerScanLine. Printed here with the rest of Mode
+// and Info, every mode QueryMode lists, the first pixel as the firmware left
+// it, and a pixel written and read back at each end of the framebuffer.
+// Every read is printed: krc before KernRift #199 dropped unused loads.
+
+import "../guest/x86/uefi.kr"
+
+static u64[1] OUT
+static u64[1] SZ
+static u64[1] INF
+static u8[16] G
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 bs = st_bs(st)
+    wrs("---\n")
+    store64(G, 0x4A3823DC9042A9DE)  store64(G + 8, 0x6A5180D0DE7AFB96)
+    uint64 s = uefi_call4(load64(bs + 320), G, 0, OUT, 0)
+    lineh("gop_status", s)
+    if s == 0 {
+        uint64 gop = OUT[0]
+        uint64 m = load64(gop + 24)
+        line("max_mode", load32(m))
+        line("mode", load32(m + 4))
+        lineh("size_of_info", load64(m + 16))
+        uint64 fb = load64(m + 24)
+        uint64 fbsz = load64(m + 32)
+        lineh("fb_base", fb)
+        lineh("fb_size", fbsz)
+        uint64 inf = load64(m + 8)
+        line("info_version", load32(inf))
+        line("hres", load32(inf + 4))
+        line("vres", load32(inf + 8))
+        line("pixel_format", load32(inf + 12))
+        lineh("mask_rg", load64(inf + 16))
+        lineh("mask_bx", load64(inf + 24))
+        line("ppsl", load32(inf + 32))
+        uint64 i = 0
+        while i < load32(m) {
+            uint64 q = uefi_call4(load64(gop), gop, i, SZ, INF)
+            uint64 qi = INF[0]
+            wrs("mode ")  wrd(i)  wr(32)  wrhex(q)  wr(32)  wrhex(SZ[0])  wr(32)
+            wrd(load32(qi + 4))  wr(120)  wrd(load32(qi + 8))  wr(32)  wrd(load32(qi + 12))  wr(32)  wrd(load32(qi + 32))  wr(10)
+            i = i + 1
+        }
+        // a mode's answer is the caller's own copy: written into, then asked
+        // again, the second answer is untouched
+        uefi_call4(load64(gop), gop, 1, SZ, INF)
+        store32(INF[0] + 4, 7)
+        uefi_call4(load64(gop), gop, 1, SZ, INF)
+        line("query_answer_fresh", load32(INF[0] + 4))
+        lineh("px_first", load32(fb))
+        store32(fb, 0x00123456)
+        lineh("px_first_back", load32(fb))
+        store32(fb + fbsz - 4, 0x00654321)
+        lineh("px_last_back", load32(fb + fbsz - 4))
+    }
+    wrs("done\n")
+    power_off(0x604)
+    loop { asm { "hlt" } }
+    return 0
+}

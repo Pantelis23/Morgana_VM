@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_unmod.kr -- a begonia guest that writes one device register the
+// begonia profile does not model, then stops on WFI.
+//
+// WHY: the phone preflight's third reason, Stage 0's own words,
+// `wrote-to-an-unmodelled-address`. Under --machine=begonia an unmodelled
+// write is dropped and counted (the trailer's `unmodelled  r N  w N`), and the
+// run carries on -- so a kernel that pokes a block nobody modelled still
+// "runs", and only the count says the emulator could not vouch for it.
+//
+// 0x13000000 IS THE MALI GPU on this SoC, the block tests/fixtures/
+// a64_unmodelled_witness.kr reads for the same reason: nothing models it.
+// WFI, not a spin, so a --preflight run of it ends at once instead of
+// spending its 700 M-step budget.
+fn main() -> uint64 {
+    store32(0x13000000, 1)
+    asm { "wfi" }
+    while 1 { }
+    return 0
+}

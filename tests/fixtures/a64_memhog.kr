@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// a64_memhog.kr -- a guest that writes one byte in every 64 KiB of the first
+// 200 MiB above its load address, then spins.
+//
+// WHY: morgana-a64 materialises guest RAM in 64 KiB chunks on first write,
+// under an optional cap (--ram-cap=, and 192 MiB built into --preflight). A
+// guest that touches more than the cap must stop the run with the named
+// reason, "guest memory cap reached", and never carry on with its writes
+// silently dropped. This touches 3,200 chunks (200 MiB) plus its own, so a
+// 16 MiB cap stops it early and a 192 MiB one stops it too.
+//
+// IT SPINS AFTER, NEVER HALTS, so a run without a cap ends on the step limit:
+// that is also the run the heartbeat row counts beats on.
+//
+// Built for --machine=begonia (load 0x40200000 there); it prints nothing, as
+// begonia has no virt UART. Every store is a byte, so with the MMU off (Device
+// memory) nothing is unaligned.
+fn main() -> uint64 {
+    uint64 a = 0x40300000
+    uint64 end = 0x40300000 + 209715200
+    while a < end {
+        store8(a, 0xA5)
+        a = a + 65536
+    }
+    while 1 { }
+    return 0
+}

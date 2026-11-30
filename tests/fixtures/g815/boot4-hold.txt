@@ -1,0 +1,19 @@
+after handover -- photograph this (held 15 s)
+[vtd] optin=1 units 2 clock lapic: fc800000 gfx: left, fc810000 tes 0->0 prs 0->0
+unit 0 fc800000 listed gfx: left, not read
+unit 1 fc810000 all tes 0->0 prs 0->0 plmr/phmr 1 code 0 now tes 0 prs 0 uc 1
+[pci] bus master was on for 1 of 2 network functions; now off
+clock lapic x2apic periodic 100 Hz, 8259 off, first 1 rate 100
+clock tsc 3072000000 cpuid15 arat 1 invtsc 1
+clock lapic 38399817 div 1 count 383998 gates ok
+clock esr 0 err 0 stray 0/00 spur 0 bad 0 irr.hi 0
+tsc 3072 MHz, timed across the firmware pause
+apic handover: x2apic svr 10f lint0 700 lint1 400 lvt.timer 20005 esr 40
+handover timer: init ffffffff cur e1b7ef44 div 0 isr1 0 irr1 0
+apic step 0: masked (lvt.timer 10000 init 0) ver 1060015; if 0
+apic verdict at handover: svr.en 1 lint0 extint -> 8259 delivered
+pit probe: not run (the clock is the lapic; irq0 masked)
+tsc raw pm 11245176 -> 11424174 in 153645452 cycles
+tsc raw hpet 204018412 -> 204961988 in 153617598 cycles
+scout: xhci 3 ports 33 conn 4; sio 7 smbus 1; hid-i2c 1 ps2k 0 ps2m 0
+REPORT.TXT saved on the stick, 9890 bytes

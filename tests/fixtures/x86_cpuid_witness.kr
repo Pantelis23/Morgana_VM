@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_cpuid_witness.kr — the CPU's identity (tests/guest/x86/cpuid.kr) and,
+// from Task 2 of the phase 2 plan, the MTRRs, as the multiboot machine sees
+// them: QEMU's default qemu64 under SeaBIOS against morgana-x86. Then it
+// powers the machine off through the ACPI port.
+
+import "../guest/x86/cpuid.kr"
+import "../guest/x86/mtrr.kr"
+
+fn main() -> uint64 {
+    wrs("---\n")
+    cpuid_dump()
+    mtrr_dump()
+    // with the APIC disabled in IA32_APIC_BASE: leaf 1's APIC bit follows EN,
+    // 0x80000001's does not (QEMU)
+    wrmsr(0x1B, rdmsr(0x1B) & 0xFFFFFFFFFFFFF7FF)
+    wrs("apic disabled\n")
+    cpuid_line(1, 0)
+    cpuid_line(0x80000001, 0)
+    wrs("done\n")
+    outw(0x604, 0x2000)
+    loop { asm { "hlt" } }
+    return 0
+}

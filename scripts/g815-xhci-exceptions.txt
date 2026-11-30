@@ -1,0 +1,4 @@
+# The differences scripts/report-diff.py forgives between the laptop's 80:14.0
+# as boot 5 shows it (tests/fixtures/g815/xhci-regs-expect.txt) and the model's
+# snapshot of it. CLASS<TAB>REGEX<TAB>REASON; each names ONE reference line;
+# test.sh counts them. Empty: the model presents boot 5's registers.

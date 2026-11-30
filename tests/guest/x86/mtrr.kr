@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// mtrr.kr -- the MTRRs as the firmware left them, one line per MSR:
+//   mtrr <msr>=<value>
+// MTRRCAP first (its VCNT bounds the variable pairs), DEF_TYPE, the eleven
+// fixed-range MSRs, then each variable base/mask pair. Shared by the
+// multiboot witness (SeaBIOS's values) and the UEFI facts witness (OVMF's).
+import "uefi.kr"
+
+fn mtrr_line(uint64 msr) {
+    wrs("mtrr ")  wrhex(msr)  wr(61)
+    uint64 v = rdmsr(msr)
+    wrhex(v)  wr(10)
+}
+fn mtrr_dump() {
+    uint64 cap = rdmsr(0xFE)
+    wrs("mtrr fe=")  wrhex(cap)  wr(10)
+    mtrr_line(0x2FF)
+    mtrr_line(0x250)
+    mtrr_line(0x258)
+    mtrr_line(0x259)
+    uint64 f = 0x268
+    while f <= 0x26F { mtrr_line(f)  f = f + 1 }
+    uint64 n = cap & 0xFF
+    uint64 i = 0
+    while i < n { mtrr_line(0x200 + i * 2)  mtrr_line(0x201 + i * 2)  i = i + 1 }
+}

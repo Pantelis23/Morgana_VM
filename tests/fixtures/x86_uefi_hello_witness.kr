@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// x86_uefi_hello_witness.kr — the smallest UEFI application that says what it
+// was handed: the System Table's signature and revision, the Boot and Runtime
+// Services tables' signatures, a ConOut, an image handle, and the stack's
+// alignment at main. Compared with QEMU+OVMF from its `---` line.
+//
+// It powers off through 0x604, q35's PM1a control block (the FADT says so;
+// x86_uefi_facts_witness prints it), so it reads no table to find the port.
+
+import "../guest/x86/uefi.kr"
+
+fn main() -> uint64 {
+    uint64 image = 0
+    uint64 st = 0
+    asm { "nop" } out(rcx -> image)
+    asm { "nop" } out(rdx -> st)
+    uint64 rsp = 0
+    asm { "mov rax, rsp" } out(rax -> rsp)
+    wrs("---\n")
+    lineh("st_sig", load64(st))
+    lineh("st_rev", load32(st + 8))
+    lineh("bs_sig", load64(st_bs(st)))
+    lineh("rt_sig", load64(st_rt(st)))
+    line("conout_nonzero", st_conout(st) != 0)
+    line("image_nonzero", image != 0)
+    line("rsp_mod16", rsp & 15)
+    wrs("done\n")
+    power_off(0x604)
+    loop { asm { "hlt" } }
+    return 0
+}
